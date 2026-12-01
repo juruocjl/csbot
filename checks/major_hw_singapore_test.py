@@ -26,6 +26,7 @@ FRONT_ICONS = next((p for p in FRONT_ICONS_CANDIDATES if p.is_dir()), FRONT_ICON
 STAGE1 = ASSETS / "2026-singapore-stage1.json"
 STAGE2 = ASSETS / "2026-singapore-stage2.json"
 STAGE2_INVITES = ASSETS / "2026-singapore-stage2.invites.json"
+STAGE3 = ASSETS / "2026-singapore-stage3.json"
 STAGE3_INVITES = ASSETS / "2026-singapore-stage3.invites.json"
 CS_SERVER_SOURCE = ROOT / "plugins" / "cs_server" / "__init__.py"
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
@@ -181,6 +182,96 @@ STAGE2_5E_NAMES = {
     "100T": "100 Thieves",
 }
 
+# hltvresult9304 as stored by the watcher (newest first), 33 finished Stage 2 games.
+STAGE2_RESULTS = [
+    ["NAVI", "Mongolz", "2:1", "csgo_mc_2400614"],
+    ["100T", "FlyQuest", "2:1", "csgo_mc_2400613"],
+    ["Nemiga", "MIBR", "2:0", "csgo_mc_2400612"],
+    ["NIP", "NAVI", "2:1", "csgo_mc_2400610"],
+    ["100T", "PARIVISION", "2:0", "csgo_mc_2400611"],
+    ["Astralis", "Mongolz", "2:1", "csgo_mc_2400608"],
+    ["FlyQuest", "EF", "2:1", "csgo_mc_2400609"],
+    ["1win", "Nemiga", "2:1", "csgo_mc_2400606"],
+    ["MIBR", "Liquid", "2:0", "csgo_mc_2400607"],
+    ["PARIVISION", "Imperial", "2:1", "csgo_mc_2400605"],
+    ["FUT", "Astralis", "2:0", "csgo_mc_2400604"],
+    ["G2", "1win", "2:0", "csgo_mc_2400602"],
+    ["EF", "LVG", "2:0", "csgo_mc_2400603"],
+    ["Mongolz", "FlyQuest", "13:8", "csgo_mc_2400601"],
+    ["NAVI", "Liquid", "13:2", "csgo_mc_2400600"],
+    ["NIP", "MIBR", "13:10", "csgo_mc_2400599"],
+    ["Nemiga", "100T", "13:11", "csgo_mc_2400598"],
+    ["FlyQuest", "PARIVISION", "16:14", "csgo_mc_2400597"],
+    ["Astralis", "NAVI", "13:11", "csgo_mc_2400596"],
+    ["MIBR", "Imperial", "16:14", "csgo_mc_2400595"],
+    ["FUT", "100T", "13:8", "csgo_mc_2400594"],
+    ["Liquid", "EF", "19:17", "csgo_mc_2400593"],
+    ["1win", "Mongolz", "13:10", "csgo_mc_2400592"],
+    ["G2", "NIP", "13:10", "csgo_mc_2400590"],
+    ["Nemiga", "LVG", "13:1", "csgo_mc_2400591"],
+    ["100T", "MIBR", "13:11", "csgo_mc_2400589"],
+    ["NAVI", "PARIVISION", "13:10", "csgo_mc_2400588"],
+    ["1win", "EF", "13:10", "csgo_mc_2400587"],
+    ["G2", "Liquid", "13:8", "csgo_mc_2400586"],
+    ["Astralis", "Imperial", "13:9", "csgo_mc_2400584"],
+    ["NIP", "Nemiga", "13:7", "csgo_mc_2400585"],
+    ["Mongolz", "LVG", "13:9", "csgo_mc_2400583"],
+    ["FUT", "FlyQuest", "13:10", "csgo_mc_2400582"],
+]
+
+# majors.im 2026-singapore Stage 3: 8 direct invites (1-8) plus the 8 Stage 2
+# advancers (9-16), seed 9-10 = 3-0, 11-13 = 3-1, 14-16 = 3-2.
+STAGE3_SEEDS = [
+    (1, "MOUZ"),
+    (2, "Vitality"),
+    (3, "FURIA"),
+    (4, "Aurora"),
+    (5, "Spirit"),
+    (6, "BetBoom"),
+    (7, "Falcons"),
+    (8, "Legacy"),
+    (9, "FUT"),
+    (10, "G2"),
+    (11, "Ninjas in Pyjamas"),
+    (12, "1win"),
+    (13, "Astralis"),
+    (14, "Nemiga"),
+    (15, "100 Thieves"),
+    (16, "Natus Vincere"),
+]
+
+# majors.im Stage 3 Round 1 == 5E event 8302 小组赛 第一轮: seed N vs seed N+8.
+STAGE3_FIRST_ROUND = [
+    ("MOUZ", "FUT"),
+    ("Vitality", "G2"),
+    ("FURIA", "Ninjas in Pyjamas"),
+    ("Aurora", "1win"),
+    ("Spirit", "Astralis"),
+    ("BetBoom", "Nemiga"),
+    ("Falcons", "100 Thieves"),
+    ("Legacy", "Natus Vincere"),
+]
+
+# Team names exactly as 5E event 8302 spells them in the Stage 3 schedule.
+STAGE3_5E_NAMES = {
+    "MOUZ": "MOUZ",
+    "Vitality": "Vitality",
+    "FURIA": "FURIA",
+    "Aurora": "Aurora",
+    "Spirit": "Spirit",
+    "BB": "BetBoom",
+    "Falcons": "Falcons",
+    "Legacy": "Legacy",
+    "FUT": "FUT",
+    "G2": "G2",
+    "NIP": "Ninjas in Pyjamas",
+    "1win": "1win",
+    "Astralis": "Astralis",
+    "Nemiga": "Nemiga",
+    "100T": "100 Thieves",
+    "NAVI": "Natus Vincere",
+}
+
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -190,6 +281,17 @@ def stage1_records() -> dict[str, tuple[int, int]]:
     """Replay the 33 stored Stage 1 results into (wins, losses) per 5E name."""
     records: dict[str, list[int]] = {}
     for winner, loser, _score, _match_id in STAGE1_RESULTS:
+        records.setdefault(winner, [0, 0])
+        records.setdefault(loser, [0, 0])
+        records[winner][0] += 1
+        records[loser][1] += 1
+    return {name: (wins, losses) for name, (wins, losses) in records.items()}
+
+
+def stage2_records() -> dict[str, tuple[int, int]]:
+    """Replay the 33 stored Stage 2 results into (wins, losses) per 5E name."""
+    records: dict[str, list[int]] = {}
+    for winner, loser, _score, _match_id in STAGE2_RESULTS:
         records.setdefault(winner, [0, 0])
         records.setdefault(loser, [0, 0])
         records[winner][0] += 1
@@ -478,6 +580,149 @@ class Stage2SwissTest(unittest.TestCase):
         self.assertGreater(len(parsed), 0)
         self.assertEqual(total, 40.0)
         self.assertEqual(set(parsed.team_to_bit), {name for _seed, name in STAGE2_SEEDS})
+
+
+class Stage3AssetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.data = load_json(STAGE3)
+        self.teams = self.data["teams"]
+
+    def test_stage3_asset_covers_16_seeds(self) -> None:
+        self.assertEqual(len(self.teams), 16)
+        self.assertEqual(sorted(t["seed"] for t in self.teams.values()), list(range(1, 17)))
+        self.assertEqual(set(self.data["systems"]), {"valve", "hltv"})
+        self.assertEqual(self.data["source"], "https://majors.im/2026/singapore")
+        # Stage 3 is played entirely as BO3, unlike the BO1 Stage 2 Swiss.
+        self.assertEqual(self.data.get("match_format"), "bo3")
+        self.assertIsNone(load_json(STAGE2).get("match_format"))
+        for name, team in self.teams.items():
+            with self.subTest(team=name):
+                self.assertGreater(team["valve"], 0)
+                self.assertGreater(team["hltv"], 0)
+                self.assertTrue(team["alias"], f"{name} lost its alias list")
+        seeds_to_names = {t["seed"]: name for name, t in self.teams.items()}
+        self.assertEqual(
+            [(seed, seeds_to_names[seed]) for seed in range(1, 17)],
+            STAGE3_SEEDS,
+        )
+
+    def test_stage3_keeps_invite_ratings_for_seeds_1_to_8(self) -> None:
+        invites = load_json(STAGE3_INVITES)["teams"]
+        self.assertEqual(len(invites), 8)
+        for name, invite in invites.items():
+            with self.subTest(team=name):
+                team = self.teams[name]
+                self.assertEqual(team["seed"], invite["seed"])
+                self.assertEqual(team["valve"], invite["valve"])
+                self.assertEqual(team["hltv"], invite["hltv"])
+                self.assertEqual(team["alias"], invite["alias"])
+        self.assertEqual({t["seed"] for t in invites.values()}, set(range(1, 9)))
+
+    def test_stage3_advancers_are_stage2_three_win_teams(self) -> None:
+        records = stage2_records()
+        self.assertEqual(len(records), 16)
+        self.assertEqual(len(STAGE2_RESULTS), 33)
+        self.assertEqual(sum(record[0] for record in records.values()), len(STAGE2_RESULTS))
+        self.assertEqual(sum(record[1] for record in records.values()), len(STAGE2_RESULTS))
+
+        alias2full = {name: name for name in self.teams}
+        for name, team in self.teams.items():
+            for alias in team["alias"]:
+                alias2full[alias] = name
+
+        winners_by_seed: dict[str, list[int]] = {"3-0": [], "3-1": [], "3-2": []}
+        advanced: set[str] = set()
+        for raw_name, (wins, losses) in records.items():
+            if wins != 3:
+                continue
+            canonical = GEN.resolve_team_name(raw_name, alias2full)
+            advanced.add(canonical)
+            winners_by_seed[f"3-{losses}"].append(self.teams[canonical]["seed"])
+
+        self.assertEqual(advanced, {name for _seed, name in STAGE3_SEEDS[8:]})
+        self.assertEqual(sorted(winners_by_seed["3-0"]), [9, 10])
+        self.assertEqual(sorted(winners_by_seed["3-1"]), [11, 12, 13])
+        self.assertEqual(sorted(winners_by_seed["3-2"]), [14, 15, 16])
+
+    def test_stage3_ratings_replay_stage2_finished_matches(self) -> None:
+        previous_teams = GEN.load_teams(STAGE2)
+        system_names = GEN.load_system_names(STAGE2)
+        alias2full = {team.name: team.name for team in previous_teams}
+        for team in previous_teams:
+            for alias in team.alias:
+                alias2full[alias] = team.name
+        rolled = GEN.apply_finished_matches_to_ratings(
+            previous_teams,
+            system_names,
+            [tuple(row) for row in STAGE2_RESULTS],
+            alias2full,
+            newest_first=True,
+        )
+        rolled_by_name = {team.name: team for team in rolled}
+        self.assertEqual(len(rolled_by_name), 16)
+        for name, team in self.teams.items():
+            if name not in rolled_by_name:
+                continue
+            expected = [int(round(value)) for value in rolled_by_name[name].rating]
+            with self.subTest(team=name):
+                self.assertEqual([team[system] for system in system_names], expected)
+
+
+class Stage3SwissTest(unittest.TestCase):
+    def test_stage3_first_round_matches_majors_im_pairings(self) -> None:
+        teams = GEN.load_teams(STAGE3)
+        swiss = SIM.SwissSystem(
+            win_matrix={},
+            records={team: SIM.Record.new() for team in teams},
+            remaining=set(teams),
+        )
+        pairs = [(team_a.name, team_b.name) for team_a, team_b in swiss.round_matches(1)]
+        self.assertEqual(pairs, STAGE3_FIRST_ROUND)
+
+    def test_stage3_5e_names_resolve_exactly(self) -> None:
+        teams = GEN.load_teams(STAGE3)
+        alias2full: dict[str, str] = {}
+        for team in teams:
+            for token in (team.name, *team.alias):
+                self.assertNotIn(token, alias2full, f"duplicate token {token!r}")
+                alias2full[token] = team.name
+        resolved = {}
+        for raw, expected in STAGE3_5E_NAMES.items():
+            with self.subTest(raw=raw):
+                canonical = GEN.resolve_team_name(raw, alias2full)
+                self.assertEqual(canonical, expected)
+                resolved[raw] = canonical
+        self.assertEqual(set(resolved.values()), {name for _seed, name in STAGE3_SEEDS})
+
+    def test_stage3_logos_exist_for_every_team(self) -> None:
+        logos = load_singapore_logos_from_source()
+        for _seed, name in STAGE3_SEEDS:
+            with self.subTest(team=name):
+                self.assertIn(name, logos)
+                path = FRONT_ICONS / logos[name]
+                self.assertTrue(path.is_file(), f"missing {path}")
+                self.assertTrue(path.read_bytes().startswith(PNG_HEADER))
+
+    def test_stage3_zero_match_simulation_runs(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = Path(tmp.name)
+        previous_cwd = os.getcwd()
+        os.chdir(tmp_path)
+        try:
+            GEN.gen_win_matrix(str(STAGE3), [])
+            simulation = SIM.Simulation(STAGE3, "win_matrix.csv")
+            self.assertTrue(simulation.force_bo3)
+            results = simulation.batch(40, show_progress=False)
+            output = tmp_path / "result.txt"
+            SIM.format_results(results, 40, 0.0, output)
+        finally:
+            os.chdir(previous_cwd)
+        self.assertTrue((tmp_path / "win_matrix.csv").exists())
+        parsed, total = VERIFY.parse_simulation_results(str(output))
+        self.assertGreater(len(parsed), 0)
+        self.assertEqual(total, 40.0)
+        self.assertEqual(set(parsed.team_to_bit), {name for _seed, name in STAGE3_SEEDS})
 
 
 if __name__ == "__main__":
