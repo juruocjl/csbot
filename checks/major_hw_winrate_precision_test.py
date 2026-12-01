@@ -29,7 +29,9 @@ import unittest
 from pathlib import Path
 
 # --- Windows test shim: allmsg imports fcntl (POSIX only) -------------------
-if "fcntl" not in sys.modules:
+try:
+    import fcntl as _real_fcntl  # noqa: F401
+except ImportError:
     _fcntl = types.ModuleType("fcntl")
     _fcntl.LOCK_EX = 2
     _fcntl.LOCK_SH = 1
