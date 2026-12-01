@@ -31,7 +31,12 @@ from sqlalchemy import update, select
 
 from .gen_win_matrix import gen_win_matrix, resolve_team_name
 from .simulate import simulate
-from .verify import parse_simulation_results, evaluate_combination
+from .verify import (
+    evaluate_combination,
+    is_stable_fail,
+    is_stable_pass,
+    parse_simulation_results,
+)
 from .playoff_homework import validate_playoff_bracket
 from . import chart as hw_chart
 from .virtual_users import (
@@ -303,12 +308,18 @@ async def _major_text_target(arg: Message) -> str | None:
 
 
 def to_emoji(val):
-    if val == 1.0:
+    """winrate → 结果 emoji；判稳过/稳挂统一走 verify 里的容差辅助函数。"""
+    if is_stable_pass(val):
         return "✅"
-    elif val == 0.0:
+    if is_stable_fail(val):
         return "❌"
-    else:
-        return "❔"
+    return "❔"
+
+
+def stage_result_flags(val) -> tuple[bool, bool]:
+    """(是否稳过, 是否稳挂)，供奖牌计数与 to_emoji 共用同一判定。"""
+    return is_stable_pass(val), is_stable_fail(val)
+
 
 @hwhelp.handle()
 async def hwhelp_funtion():
@@ -1097,9 +1108,10 @@ async def allrank_function(bot: Bot, message: GroupMessageEvent):
         right = 0
         wrong = 0
         for stage in major_all_stages:
-            if data.get(stage, float("nan")) == 1.0:
+            passed, failed = stage_result_flags(data.get(stage, float("nan")))
+            if passed:
                 right += 1
-            elif data.get(stage, float("nan")) == 0.0:
+            elif failed:
                 wrong += 1
         if right == 6:
             text += "💎 "

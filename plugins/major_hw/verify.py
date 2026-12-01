@@ -1,6 +1,6 @@
-
 from collections import defaultdict
 import json
+import math
 import re
 
 
@@ -15,6 +15,39 @@ def _mask_from_names(names, team_to_bit: dict[str, int]) -> int:
     for name in names:
         mask |= team_to_bit[name]
     return mask
+
+
+# 浮点误差容差：远小于任何真实「未定对局」的最小分支概率，只用来吸收 IEEE 754 求和误差
+WINRATE_EPS = 1e-9
+
+
+def clamp_probability(value: float) -> float:
+    """把概率钳位到 [0.0, 1.0]；NaN 原样透传，不伪装成稳过或稳挂。"""
+    if math.isnan(value):
+        return value
+    return min(1.0, max(0.0, value))
+
+
+def is_stable_pass(value) -> bool:
+    """判稳过：忽略 NaN / 非有限值，容忍 IEEE 754 误差（如 1.0000000000000002 / 0.9999999999999999）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(number):
+        return False
+    return number >= 1.0 - WINRATE_EPS
+
+
+def is_stable_fail(value) -> bool:
+    """判稳挂：忽略 NaN / 非有限值，容忍 IEEE 754 误差（如 -1e-16 / 1e-16）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(number):
+        return False
+    return number <= WINRATE_EPS
 
 
 def parse_simulation_results(file_path: str) -> tuple[SimulationResults, float]:
@@ -73,14 +106,22 @@ def evaluate_combination(combo: dict, results: dict) -> tuple:
 
     Returns:
         tuple: (正确数列表, 正确数>=5的概率, 正确数期望)
+
+    精度说明：``sum()`` 在 3.12 起使用补偿求和，而循环内 ``+=`` 是朴素累加，
+    两者混用会让全过场景算出 ``1.0000000000000002`` / ``0.9999999999999999``。
+    这里统一改用 ``math.fsum``，并对「全过 / 全挂」直接返回精确 ``1.0`` / ``0.0``，
+    其余情况再做 ``[0.0, 1.0]`` 钳位。
     """
     correct_counts = []
-    total_weight = sum(results.values())
+    weights = [float(count) for count in results.values()]
+    total_weight = math.fsum(weights)
     if total_weight <= 0:
         return correct_counts, 0.0, 0.0
 
-    ge5_weight = 0.0
-    expected_total = 0.0
+    ge5_weights: list[float] = []
+    expected_terms: list[float] = []
+    positive_branches = 0
+    ge5_branches = 0
     team_to_bit = getattr(results, "team_to_bit", {})
     combo_masks = None
     if team_to_bit:
@@ -102,10 +143,22 @@ def evaluate_combination(combo: dict, results: dict) -> tuple:
             correct += len(set(combo['3-0']) & set(three_zero))
             correct += len(set(combo['3-1/3-2']) & set(three_one_two))
             correct += len(set(combo['0-3']) & set(zero_three))
+        count = float(count)
+        # 只让「正权重」分支参与全过/全挂判定，零权重分支不会污染结论
+        if count > 0.0:
+            positive_branches += 1
+            if correct >= 5:
+                ge5_branches += 1
         if correct >= 5:
-            ge5_weight += count
-        expected_total += correct * count
+            ge5_weights.append(count)
+        expected_terms.append(correct * count)
 
-    prob_ge5 = ge5_weight / total_weight
-    expected_value = expected_total / total_weight
+    if positive_branches and ge5_branches == positive_branches:
+        prob_ge5 = 1.0
+    elif ge5_branches == 0:
+        prob_ge5 = 0.0
+    else:
+        prob_ge5 = clamp_probability(math.fsum(ge5_weights) / total_weight)
+
+    expected_value = math.fsum(expected_terms) / total_weight
     return correct_counts, prob_ge5, expected_value
