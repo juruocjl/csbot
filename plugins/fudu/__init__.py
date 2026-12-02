@@ -1,6 +1,6 @@
 from nonebot import get_plugin_config
 from nonebot.plugin import PluginMetadata
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, NoticeEvent, Message, MessageSegment, Bot
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, NoticeEvent, Message, MessageSegment, Bot
 from nonebot import logger
 from nonebot import on_command, on_notice, on_message
 from nonebot import require
@@ -27,6 +27,7 @@ from ..utils import local_storage
 from ..utils import async_session_factory
 from ..utils import get_today_start_timestamp, getcard
 from ..utils import local_record_segment
+from ..utils.forward import send_or_forward_group_text
 
 import math
 import random
@@ -133,8 +134,8 @@ def bancheck(event: NoticeEvent):
 admincheck = on_notice(bancheck, priority=100, block=False)
 
 @fuduhelp.handle()
-async def fuduhelp_function():
-    await fuduhelp.finish(f"""禁言概率公式：max(0.02,tanh((本句点数*累计点数-50)/500))
+async def fuduhelp_function(bot: Bot, message: MessageEvent):
+    text = f"""禁言概率公式：max(0.02,tanh((本句点数*累计点数-50)/500))
 管理员被撤销概率公式：max(0,tanh((本句点数*累计点数/100-50)/500))
 复读自己/使用poke5，第一遍复读1，二遍复读2，之后复读3，禁言点数为禁言时长（单位秒），取消禁言为50。
 复读时会给第一个发消息的人加一点奖励点数，奖励点数不参与概率计算。骂sb额外增加5点，3条相同会给@对象禁言。
@@ -142,7 +143,13 @@ async def fuduhelp_function():
 管理员可以在竞选后12小时内使用/转让 @人 将管理员身份转让给群成员。
 若两条相同消息间隔不超过{config.cs_fudu_delay}s，即使中间有其他消息，也会被认为是复读。
 管理员roll点权重为 (常规点数/(禁言次数+1)+奖励点数+1)*log(1+天梯场次+0.6*官匹场次+0.3*内战场次)
-""")
+"""
+    sid = message.get_session_id()
+    if sid.startswith("group_"):
+        await send_or_forward_group_text(
+            bot, sid.split("_")[1], text, title="复读与竞选帮助", node_nickname="复读帮助")
+        await fuduhelp.finish()
+    await fuduhelp.finish(text)
 
 def sigmoid_step(x, admin = False):
     x = float(x)  # 确保 x 是 float 类型，处理 Decimal 等其他数值类型
@@ -407,7 +414,8 @@ async def roll_admin(groupid: str):
     totsum = sum(weights)
     
     await bot.send_group_msg(group_id=int(groupid), message='恭喜' + MessageSegment.at(newadmin) + f" 以{point:.2f}/{totsum:.2f}选为管理员")
-    await bot.send_group_msg(group_id=int(groupid), message=text)
+    await send_or_forward_group_text(
+        bot, groupid, text, title="管理员竞选得分榜", node_nickname="竞选计分")
     await local_storage.set(f'adminqq{groupid}', str(newadmin))
     await local_storage.set(f'adminqqalive{groupid}', '1')
     await local_storage.set(f'admin_transfer_banned{groupid}', "[]")
@@ -425,9 +433,12 @@ async def pointrank_function(bot: Bot, message: GroupMessageEvent):
         banned_uid_set = set()
     users = await calc_roll_point(gid, "今日", 0, banned_uids=banned_uid_set)
     text = await get_roll_point_text(bot, gid, users)
-    msg = await pointrank.send(text.strip())
+    msg = await send_or_forward_group_text(
+        bot, gid, text.strip(), title="复读点数排行", node_nickname="点数排行")
     await asyncio.sleep(config.cs_fudu_rank_delete_delay)
-    await bot.delete_msg(message_id=msg['message_id'])
+    message_id = msg.get("message_id") if isinstance(msg, dict) else None
+    if message_id is not None:
+        await bot.delete_msg(message_id=message_id)
 
 @roll.handle()
 async def roll_function(message: GroupMessageEvent):

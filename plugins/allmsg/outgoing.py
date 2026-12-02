@@ -109,7 +109,7 @@ def searchable_message(payload: list) -> Message:
     for item in payload:
         if item["type"] == "node":
             data = item["data"]
-            label = str(data.get("name", "转发节点"))[:100]
+            label = str(data.get("nickname") or data.get("name") or "转发节点")[:100]
             result += MessageSegment.text(f"\n[机器人合并转发节点，展示名：{label}，非认证发言身份]\n")
             if "content" in data:
                 result += searchable_message(data["content"])

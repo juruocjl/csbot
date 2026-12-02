@@ -1,6 +1,6 @@
 from nonebot import get_plugin_config
 from nonebot.plugin import PluginMetadata
-from nonebot.adapters.onebot.v11 import Message, MessageEvent, MessageSegment
+from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent, MessageSegment
 import re
 from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
@@ -17,6 +17,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 require("utils")
 from ..utils import output
+from ..utils.forward import send_or_forward_group_text
 
 require("cs_db_val")
 from ..cs_db_val import db as db_val
@@ -110,17 +111,32 @@ async def get_report(time_type, steamids):
     result += "= 本周受害者 = " + await get_report_part("受益", "本周", steamids, False, "p2", n=1, filter = lambda x: x < 0)
     return result
 
+async def send_report_text(bot: Bot, message: MessageEvent, text: str, *, title: str) -> bool:
+    """群聊走合并转发（短文自动直发）；私聊返回 False 由调用方原样直发。"""
+    sid = message.get_session_id()
+    if not sid.startswith("group_"):
+        return False
+    await send_or_forward_group_text(bot, sid.split("_")[1], text, title=title, node_nickname=title)
+    return True
+
+
 @weekreport.handle()
-async def weekreport_function(message: MessageEvent):
+async def weekreport_function(bot: Bot, message: MessageEvent):
     sid = message.get_session_id()
     steamids = await db_val.get_member_steamid(sid)
-    await weekreport.finish("== 周报 ==\n" + await get_report("本周", steamids))
+    text = "== 周报 ==\n" + await get_report("本周", steamids)
+    if await send_report_text(bot, message, text, title="CSBot 周报"):
+        await weekreport.finish()
+    await weekreport.finish(text)
     
 @dayreport.handle()
-async def dayreport_function(message: MessageEvent):
+async def dayreport_function(bot: Bot, message: MessageEvent):
     sid = message.get_session_id()
     steamids = await db_val.get_member_steamid(sid)
-    await dayreport.finish("== 日报 ==\n" + await get_report("今日", steamids))
+    text = "== 日报 ==\n" + await get_report("今日", steamids)
+    if await send_report_text(bot, message, text, title="CSBot 日报"):
+        await dayreport.finish()
+    await dayreport.finish(text)
 
 @scheduler.scheduled_job("cron", hour="23", minute="30", id="dayreport")
 @send_day_report.handle()
@@ -141,11 +157,9 @@ async def send_day_report_function():
         sid = f"group_{groupid}_?"
         steamids = await db_val.get_member_steamid(f"group_{groupid}")
         daily_report = await get_report("今日", steamids)
-        await bot.send_msg(
-            message_type="group",
-            group_id=groupid,
-            message="== 23:30自动日报 ==\n" + daily_report
-        )
+        await send_or_forward_group_text(
+            bot, groupid, "== 23:30自动日报 ==\n" + daily_report,
+            title="CSBot 日报", node_nickname="CSBot 日报")
         chat_id = str(uuid.uuid4())
         await bot.send_msg(
             message_type="group",
@@ -159,11 +173,9 @@ async def send_day_report_function():
             "请结合今日天梯，官匹，内战数据，锐评本群今日的cs情况，不必给出具体的数据，只需要总体的评价，尽可能犀利尖锐。",
             chat_id=chat_id,
         )
-        await bot.send_msg(
-            message_type="group",
-            group_id=groupid,
-            message=render_at_segments(ai_report)
-        )
+        await send_or_forward_group_text(
+            bot, groupid, ai_report, title="CSBot 日报锐评", node_nickname="日报锐评",
+            render_segment=render_at_segments)
 
 @scheduler.scheduled_job("cron", day_of_week="sun", hour="23", minute="45", id="weekreport")
 async def send_week_report():
@@ -172,11 +184,9 @@ async def send_week_report():
         sid = f"group_{groupid}_?"
         steamids = await db_val.get_member_steamid(f"group_{groupid}")
         weekly_report = await get_report("本周", steamids)
-        await bot.send_msg(
-            message_type="group",
-            group_id=groupid,
-            message="== 周日23:45自动周报 ==\n" + weekly_report
-        )
+        await send_or_forward_group_text(
+            bot, groupid, "== 周日23:45自动周报 ==\n" + weekly_report,
+            title="CSBot 周报", node_nickname="CSBot 周报")
         chat_id = str(uuid.uuid4())
         await bot.send_msg(
             message_type="group",
@@ -190,8 +200,6 @@ async def send_week_report():
             "请结合本周天梯，官匹，内战数据，锐评本群本周的cs情况，不必给出具体的数据，只需要总体的评价，尽可能犀利尖锐。",
             chat_id=chat_id,
         )
-        await bot.send_msg(
-            message_type="group",
-            group_id=groupid,
-            message=render_at_segments(ai_report)
-        )
+        await send_or_forward_group_text(
+            bot, groupid, ai_report, title="CSBot 周报锐评", node_nickname="周报锐评",
+            render_segment=render_at_segments)

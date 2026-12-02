@@ -10,9 +10,11 @@ import uuid
 
 
 class ScriptSandbox:
-    def __init__(self, dispatch, artifacts: Path, image="csbot-ai-python:1", *, source_root: Path | None = None):
+    def __init__(self, dispatch, artifacts: Path, image="csbot-ai-python:1", *, source_root: Path | None = None,
+                 files_root: Path | None = None):
         self.dispatch,self.artifacts,self.image = dispatch,artifacts,image
         self.source_root = source_root
+        self.files_root = files_root
 
     async def run(self, code: str):
         if not isinstance(code,str) or len(code.encode()) > 64*1024:
@@ -67,6 +69,9 @@ class ScriptSandbox:
             if font.is_file():command+=['--mount',f'type=bind,src={font},dst=/opt/chart-font.ttf,readonly']
             if self.source_root is not None:
                 command += ["--mount", f"type=bind,src={self.source_root},dst=/source,readonly"]
+            if self.files_root is not None:
+                # 本轮下载的群文件单独只读挂载，绝不暴露宿主其他目录。
+                command += ["--mount", f"type=bind,src={self.files_root},dst=/files,readonly"]
             command.append(self.image)
             process = None
             output=bytearray()

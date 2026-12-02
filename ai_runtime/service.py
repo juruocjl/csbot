@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import weakref
 import time
 import uuid
@@ -137,8 +138,16 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
         try:
             await archive(chat_id,"user",prompt,None,None,False)
             broker=DataBroker(factory,gid,Path(os.environ["CS_AI_GAME_DB"]) if os.getenv("CS_AI_GAME_DB") else None)
-            group=GroupKnowledge(broker,cache=media_cache())
-            with ExitStack() as leases:
+            # 群文件下载目录按轮临时创建：放在本轮 scope 目录内（与 workspace 同级），
+            # 避开 systemd PrivateTmp 的私有 /tmp；轮次结束（含异常）自动彻底清理。
+            scope_root=Path(os.getenv("CS_AI_STATE_DIR","data/ai")).resolve()/"scopes"/scope
+            scope_root.mkdir(parents=True,exist_ok=True)
+            os.chmod(scope_root,0o700)
+            with ExitStack() as leases, tempfile.TemporaryDirectory(
+                    prefix="csbot-files-",dir=scope_root) as turn_files_raw:
+                turn_files=Path(turn_files_raw)
+                os.chmod(turn_files,0o755)
+                group=GroupKnowledge(broker,cache=media_cache(),files_dir=turn_files,factory=factory)
                 pinned=set()
                 def pin_image(image):
                     digest=image['image_id']
@@ -148,6 +157,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                             leases.enter_context(media_cache().lease(digest))
                         pinned.add(digest)
                     return image
+                group.pin_image=pin_image
                 async def dispatch(request):
                     method=request.get("method")
                     if method=='catalog':
@@ -218,6 +228,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                     read_only_memory=bool(memory_source_dir is not None),
                     usage_scene=effective_usage_scene,enable_image_gen=effective_image_gen,
                     session_title=session_title(channel,gid,uid),
+                    files_dir=turn_files,
                     on_usage=lambda item: record_usage_for_run(store,run_id=chat_id,channel=channel,group_id=gid,item=item,publish_fn=publish))
                 output="\n\n".join(item["content"] for item in result["messages"])
                 if not output.strip():

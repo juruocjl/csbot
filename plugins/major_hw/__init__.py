@@ -17,6 +17,7 @@ require("utils")
 from ..utils import async_session_factory
 from ..utils import local_storage
 from ..utils import getcard
+from ..utils.forward import send_or_forward_group_text
 
 from unicodedata import normalize
 from dataclasses import dataclass, field
@@ -322,9 +323,9 @@ def stage_result_flags(val) -> tuple[bool, bool]:
 
 
 @hwhelp.handle()
-async def hwhelp_funtion():
+async def hwhelp_funtion(bot: Bot, message: MessageEvent):
     if config.major_stage == "playoffs":
-        await hwhelp.finish(f"""当前状态 {major_stage_name}
+        text = f"""当前状态 {major_stage_name}
 /做作业 Aurora,FURIA,Spirit,Vitality,Aurora,Spirit,Spirit
 添加淘汰赛作业，格式为 4强x4,2强x2,冠军x1。作业必须是合法锦标赛结果：4强每场八强赛选一队，2强两个半区各选一队，冠军来自2强。
 八强对阵 {playoff_matchups}
@@ -338,9 +339,9 @@ async def hwhelp_funtion():
 /作业打星 列表
 （管理员）查看当前赛事打🌟名单（未购通行证，不占名次）
 /作业打星 @某人 [更多目标]
-（管理员）加入打🌟名单；/作业打星 取消 @某人 移出""")
+（管理员）加入打🌟名单；/作业打星 取消 @某人 移出"""
     else:
-        await hwhelp.finish(f"""当前状态 {major_stage_name}
+        text = f"""当前状态 {major_stage_name}
 /做作业 team30,team30,team31/team32,team31/team32,team31/team32,team31/team32,team31/team32,team31/team32,team03,team03
 添加作业，可用队伍 {major_teams}
 /查看作业 [@某人|主播名]
@@ -360,7 +361,13 @@ async def hwhelp_funtion():
 /作业打星 列表
 （管理员）查看当前赛事打🌟名单（未购通行证，不占名次）
 /作业打星 @某人 [更多目标]
-（管理员）加入打🌟名单；/作业打星 取消 @某人 移出""")
+（管理员）加入打🌟名单；/作业打星 取消 @某人 移出"""
+    sid = message.get_session_id()
+    if sid.startswith("group_"):
+        await send_or_forward_group_text(
+            bot, sid.split("_")[1], text, title="Major 作业帮助", node_nickname="作业帮助")
+        await hwhelp.finish()
+    await hwhelp.finish(text)
 
 async def calc_val(uid: str) -> tuple[float, float] | None:
     if config.major_stage == "playoffs":
@@ -503,7 +510,9 @@ async def hwrank_function(bot: Bot, message: GroupMessageEvent):
         name = await _major_member_name(bot, gid, member.uid)
         prefix = "🌟 " if starred else f"{rank}. "
         text += f"\n{prefix}{name} 通过率 {member.winrate}"
-    await hwrank.finish(text)
+    await send_or_forward_group_text(
+        bot, gid, text, title=f"{major_stage_name} 作业排行", node_nickname="作业排行")
+    await hwrank.finish()
 
 @hwdetail.handle()
 async def hwdetail_function(bot: Bot, message: GroupMessageEvent, arg: Message = CommandArg()):
@@ -1128,7 +1137,9 @@ async def allrank_function(bot: Bot, message: GroupMessageEvent):
         if str(uid).strip() in starred_uids:
             text += " 🌟"
         text += "\n"
-    await allrank.finish(text)
+    await send_or_forward_group_text(
+        bot, gid, text, title=f"{config.major_name} 赛事作业结果", node_nickname="作业结果")
+    await allrank.finish()
 
 @hwout.handle()
 async def hwout_function(bot: Bot, args: Message = CommandArg()):

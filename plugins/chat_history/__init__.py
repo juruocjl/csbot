@@ -408,6 +408,17 @@ def parse_message_segments(segments: Iterable[Any]) -> ParsedMessage:
                 text_parts.append(f"(图片摘要：{summary})")
         elif seg_type == "face" and len(raw_seg) >= 2:
             text_parts.append(f"[face:{raw_seg[1]}]")
+        elif seg_type == "forwardv2":
+            # 合并转发：文本只留短标记，具体内容用该行 record_id 调 read_forward。
+            text_parts.append("[forward]")
+        elif seg_type == "filev2" and len(raw_seg) >= 2 and isinstance(raw_seg[1], dict):
+            from ai_runtime.group_media import format_size_label
+            file_name = str(raw_seg[1].get("file_name") or "").replace("\x00", " ").replace("\n", " ").strip()
+            if file_name:
+                size_label = format_size_label(raw_seg[1].get("file_size"))
+                text_parts.append(f"[file:{file_name} ({size_label})]")
+            else:
+                text_parts.append("[file]")
         else:
             text_parts.append(f"[{seg_type}]")
 

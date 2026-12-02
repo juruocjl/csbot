@@ -18,6 +18,9 @@ CALLS = {
     'group_admins': {'params': {}, 'description': '机器人自维护的在位竞选管理员及设置昵称权限，仅查询本群数据库状态，不查询或提供QQ角色。'},
     'election_rules': {'params': {}, 'description': '实际复读/管理员竞选规则、时间窗口、当前群是否启用定时竞选/禁言。'},
     'points_today': {'params': {'uid': '可选QQ字符串', 'day': 0}, 'description': '复读业务日（本机时区23:55起）常规点、奖励点、惩罚触发次数；day=1为上一业务日。不传uid返回有流水者排行，并非竞选概率。'},
+    'group_files': {'params': {'folder_id': '', 'search': '', 'limit': 50}, 'description': '本群群文件与子目录列表（仅群号由服务端决定）；按文件名/上传者/目录名过滤，limit最大100。返回的file_id可在本轮用于download_group_file。'},
+    'download_group_file': {'params': {'record_id': None, 'file_id': None, 'forward_ref': None}, 'description': '三者择一下载本群文件：record_id（[file:...]消息）、file_id（须先group_files）、forward_ref（read_forward返回的转发内图片/文件）。单文件≤20MiB、每轮≤4个且累计≤32MiB，落盘只读，返回container_path(/files/...)与host_path。'},
+    'read_forward': {'params': {'record_id': '必填，[forward]消息的record_id', 'max_depth': 3, 'max_nodes': 100, 'fetch_images': False}, 'description': '展开本群合并转发聊天记录：返回发送者/时间/文本/图片/文件/嵌套节点，最多3层100节点；图片与文件给forward_ref供download_group_file。'},
 }
 
 
@@ -63,15 +66,33 @@ def point_window(day=0, now=None):
 
 
 class GroupKnowledge:
-    def __init__(self, broker, *, bot_provider=live_bot, settings_provider=settings, cache=None):
+    def __init__(self, broker, *, bot_provider=live_bot, settings_provider=settings, cache=None,
+                 files_dir=None, factory=None, pin_image=None):
         self.broker = broker
         self.gid = qq_id(broker.group_id)
         self.bot_provider = bot_provider
         self.settings_provider = settings_provider
         self.cache = cache
+        self.files_dir = files_dir
+        self.factory = factory
+        self.pin_image = pin_image
         self._members = None
         self._members_checked = None
         self._avatars = {}
+        self._media = None
+
+    async def bot(self):
+        try:
+            return self.bot_provider()
+        except Exception:
+            raise ValueError('QQ connection unavailable; group file access cannot be confirmed') from None
+
+    @property
+    def media(self):
+        if self._media is None:
+            from .group_media import GroupMedia
+            self._media = GroupMedia(self)
+        return self._media
 
     async def members(self):
         # One name/membership snapshot per invocation. Platform roles are
@@ -187,6 +208,18 @@ class GroupKnowledge:
             raise ValueError('unknown group query parameter; consult catalog')
         if name == 'election_rules':
             return self.rules()
+        if name == 'group_files':
+            return await self.media.group_files(params.get('folder_id', ''), params.get('search', ''),
+                                                params.get('limit', 50))
+        if name == 'download_group_file':
+            return await self.media.download_group_file(record_id=params.get('record_id'),
+                                                        file_id=params.get('file_id'),
+                                                        forward_ref=params.get('forward_ref'))
+        if name == 'read_forward':
+            return await self.media.read_forward(params.get('record_id'),
+                                                 params.get('max_depth', 3),
+                                                 params.get('max_nodes', 100),
+                                                 params.get('fetch_images', False))
         if name == 'points_today':
             start, end = point_window(params.get('day', 0))
             uid = params.get('uid')

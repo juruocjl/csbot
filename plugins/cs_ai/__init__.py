@@ -11,6 +11,14 @@ from nonebot import logger
 
 require("utils")
 from ..utils import async_session_factory, get_session
+from ..utils.forward import (
+    DEFAULT_FORWARD_MIN_CHARS,
+    DEFAULT_FORWARD_MIN_LINES,
+    should_forward_text,
+    split_text_for_forward,
+    send_group_forward_nodes,
+    send_long_group_text,
+)
 
 require("runtime_config")
 from ..runtime_config import runtime_config
@@ -77,9 +85,8 @@ runtime_config.register_default("cs_ai_model", config.cs_ai_model)
 runtime_config.register_default("cs_ai_blocked_users", [])
 
 GROUP_RANKING_RESULT_LIMIT = 10
-AI_FORWARD_MIN_CHARS = 500
-AI_FORWARD_MIN_LINES = 6
-AI_FORWARD_NODE_MAX_CHARS = 1600
+AI_FORWARD_MIN_CHARS = DEFAULT_FORWARD_MIN_CHARS
+AI_FORWARD_MIN_LINES = DEFAULT_FORWARD_MIN_LINES
 
 MARKDOWN_PATTERN = re.compile(
     r"(^\s{0,3}#{1,6}\s+)|"
@@ -123,31 +130,11 @@ def _render_at_segments(text: str) -> Message:
 
 
 def _should_forward_ai_result(text: str) -> bool:
-    return len(text) >= AI_FORWARD_MIN_CHARS or text.count("\n") + 1 >= AI_FORWARD_MIN_LINES
+    return should_forward_text(text, min_chars=AI_FORWARD_MIN_CHARS, min_lines=AI_FORWARD_MIN_LINES)
 
 
-def _split_forward_text(text: str, max_chars: int = AI_FORWARD_NODE_MAX_CHARS) -> list[str]:
-    paragraphs = text.splitlines(keepends=True)
-    chunks: list[str] = []
-    current = ""
-    for paragraph in paragraphs:
-        if len(paragraph) > max_chars:
-            if current.strip():
-                chunks.append(current.rstrip())
-                current = ""
-            for start in range(0, len(paragraph), max_chars):
-                chunk = paragraph[start : start + max_chars].strip()
-                if chunk:
-                    chunks.append(chunk)
-            continue
-        if len(current) + len(paragraph) > max_chars and current.strip():
-            chunks.append(current.rstrip())
-            current = paragraph
-        else:
-            current += paragraph
-    if current.strip():
-        chunks.append(current.rstrip())
-    return chunks or [text]
+def _split_forward_text(text: str) -> list[str]:
+    return split_text_for_forward(text)
 
 
 @asynccontextmanager
@@ -301,22 +288,15 @@ async def _send_ai_forward_result(
     *,
     prompt: str | None = None,
     prompt_user_id: str | None = None,
+    extra_image_segments: list[MessageSegment] | None = None,
 ) -> bool:
-    try:
-        bot_uin = int(str(getattr(bot, "self_id", "0")) or "0")
-        nodes = Message()
-        if prompt:
-            prompt_uin = int(prompt_user_id) if prompt_user_id and prompt_user_id.isdigit() else bot_uin
-            nodes += MessageSegment.node_custom(prompt_uin, "用户提问", _render_at_segments(prompt))
-        chunks = _split_forward_text(text)
-        for index, chunk in enumerate(chunks, start=1):
-            nickname = "CSBot AI" if len(chunks) == 1 else f"CSBot AI {index}/{len(chunks)}"
-            nodes += MessageSegment.node_custom(bot_uin, nickname, _render_at_segments(chunk))
-        await bot.call_api("send_group_forward_msg", group_id=int(group_id), messages=nodes)
-        return True
-    except Exception as e:
-        logger.warning(f"send ai forward result failed: {e}")
-        return False
+    """长文/图文回复统一走合并转发；只在这里尝试，失败由调用方回退直发。"""
+    ok, _ = await send_long_group_text(
+        bot, group_id, text, title="CSBot AI 回复", node_nickname="CSBot AI",
+        prompt_text=prompt, prompt_user_id=prompt_user_id,
+        extra_image_segments=extra_image_segments, always_forward=True,
+        render_segment=_render_at_segments)
+    return ok
 
 
 def _chat_user_filters(values: Any) -> list[str]:
@@ -339,7 +319,8 @@ def _string_list(values: Any, limit: int = 20) -> list[str]:
 
 
 def _format_ai_message(msg: Message, image_ids: list[str] | None = None,
-                       at_names: dict[str, str] | None = None) -> str:
+                       at_names: dict[str, str] | None = None,
+                       record_id: int | None = None) -> str:
     from ai_runtime.mentions import render_at
     image_ids = image_ids or []
     at_names = at_names or {}
@@ -357,6 +338,17 @@ def _format_ai_message(msg: Message, image_ids: list[str] | None = None,
             else:
                 parts.append("[image:unavailable]")
             image_index += 1
+        elif seg.type == "file":
+            from ai_runtime.group_media import format_size_label
+            file_name = str(seg.data.get("file") or seg.data.get("name") or "").strip()
+            size_label = format_size_label(seg.data.get("file_size", seg.data.get("size")))
+            suffix = f", record_id={record_id}" if record_id else ""
+            if file_name:
+                parts.append(f"[file:{file_name} ({size_label}){suffix}]")
+            else:
+                parts.append(f"[file{suffix}]" if suffix else "[file]")
+        elif seg.type == "forward":
+            parts.append(f"[forward, record_id={record_id}]" if record_id else "[forward]")
     return "".join(parts).strip()
 
 
@@ -1195,7 +1187,8 @@ async def ai_ask2(
                     if current_mid is not None else None)
     image_ids=re.findall(r"\[image:([0-9a-f]{16})\]",current_record["text"]) if current_record else []
     text = _format_ai_message(msg, image_ids,
-                              current_record.get("mentioned_names",{}) if current_record else {})
+                              current_record.get("mentioned_names",{}) if current_record else {},
+                              current_record.get("message_id") if current_record else None)
     is_supplement=text.startswith(('补充：','补充:'))
     msg2id: int | None = None
     try:
@@ -1252,30 +1245,41 @@ async def ai_ask2(
         return MessageSegment.at(uid) + " 这次没能完成，记录已保留，可以稍后重试。"
     from ai_runtime.store import state_store
     generated=state_store().rows('SELECT digest FROM run_images WHERE run_id=?',(chat_id,))
-    if _should_forward_ai_result(ai_text) and not generated:
+    image_segments: list[MessageSegment] = []
+    image_notes: list[str] = []
+    if generated:
+        for image in generated:
+            try:
+                with media_cache().lease(image['digest']) as image_path:
+                    image_segments.append(image_segment(image_path.read_bytes()))
+            except FileNotFoundError:
+                image_notes.append('生成的原图已淘汰，未发送低清替代图；可让我重新生成。')
+    forward_text = ai_text
+    if image_notes:
+        forward_text = ai_text + "\n" + "\n".join(image_notes)
+    if _should_forward_ai_result(ai_text):
+        # 1A：长文无论是否带生成图都先尝试合并转发（图片作为独立节点同发）。
         sent_forward = False
         try:
             sent_forward = await _send_ai_forward_result(
                 bot,
                 group_id_from_sid(sid),
-                ai_text,
+                forward_text,
                 prompt=text,
                 prompt_user_id=uid,
+                extra_image_segments=image_segments,
             )
         except Exception as e:
             logger.warning(f"prepare ai forward result failed: {e}")
         if sent_forward:
             return None
 
+    # 常规群消息回退路径：转发失败或短文直发，绝不再重复发一条。
     ai_message = _render_at_segments(ai_text)
-    if generated:
-        from ai_runtime.media import media_cache
-        for image in generated:
-            try:
-                with media_cache().lease(image['digest']) as image_path:
-                    ai_message+=image_segment(image_path.read_bytes())
-            except FileNotFoundError:
-                ai_message+='\n生成的原图已淘汰，未发送低清替代图；可让我重新生成。'
+    for segment in image_segments:
+        ai_message += segment
+    if image_notes:
+        ai_message += "\n" + "\n".join(image_notes)
 
     if msg2id is not None:
         return MessageSegment.reply(msg2id) + MessageSegment.at(uid) + " " + ai_message

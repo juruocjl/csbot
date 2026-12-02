@@ -62,6 +62,20 @@ class QQOutputGuardLogicTest(unittest.TestCase):
         )
         self.assertEqual(parameters["required"], ["decision", "text", "reason"])
 
+    def test_emphasis_markers_are_stripped_safely(self):
+        draft = "**结论**：__明天__ 有 ~~比赛~~，结果见 [at:123456]"
+        self.assertEqual(
+            GUARD.normalize_qq_plain_text(draft),
+            "结论：明天 有 比赛，结果见 [at:123456]",
+        )
+
+    def test_identifiers_and_math_survive_normalization(self):
+        draft = "`__init__` 和 snake_case_name，算式 2 * 3 * 4 不动"
+        self.assertEqual(
+            GUARD.normalize_qq_plain_text(draft),
+            "__init__ 和 snake_case_name，算式 2 * 3 * 4 不动",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

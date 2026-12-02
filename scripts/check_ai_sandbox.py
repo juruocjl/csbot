@@ -1,5 +1,6 @@
 """Linux/Docker integration check, using synthetic data and no credentials."""
 import asyncio
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -15,7 +16,17 @@ async def main():
             return {"rows":[{"uid":"fixture","steamid":"fixture"}],"truncated":False}
         raise ValueError("only synthetic members fixture is available")
     with tempfile.TemporaryDirectory(prefix="csbot-sandbox-check-") as tmp, source_snapshot() as source:
-        sandbox=ScriptSandbox(fixture,Path(tmp)/"artifacts",source_root=source.root)
+        root=Path(tmp)
+        files_root=root/"files"
+        files_root.mkdir(mode=0o755)
+        os.chmod(files_root,0o755)
+        sample=files_root/"1234abcd-sample.txt"
+        sample.write_text("fixture-file-content",encoding="utf-8")
+        os.chmod(sample,0o444)
+        picture=files_root/"1234abcd-shot.png"
+        picture.write_bytes(b"\x89PNG\r\n\x1a\n"+b"\x00"*16)
+        os.chmod(picture,0o444)
+        sandbox=ScriptSandbox(fixture,root/"artifacts",source_root=source.root,files_root=files_root)
         code='''import csdata,json,os,socket
 from pathlib import Path
 assert Path("/source/plugins/fudu/__init__.py").is_file()
@@ -27,6 +38,23 @@ for target in (Path("/source/plugins/fudu/__init__.py"), Path("/source/new-file.
     try: target.write_text("attempted mutation")
     except OSError: pass
     else: raise AssertionError("source snapshot was writable")
+assert sorted(item.name for item in Path("/files").iterdir())==["1234abcd-sample.txt","1234abcd-shot.png"]
+assert Path("/files/1234abcd-sample.txt").read_text()=="fixture-file-content"
+assert Path("/files/1234abcd-shot.png").read_bytes().startswith(b"\\x89PNG")
+try:
+    Path("/files/new-file.txt").write_text("bad")
+except OSError:
+    pass
+else:
+    raise AssertionError("files mount was writable")
+try:
+    Path("/files/1234abcd-sample.txt").write_text("bad")
+except OSError:
+    pass
+else:
+    raise AssertionError("read-only group file was writable")
+import pypdf,openpyxl,docx
+assert pypdf.__version__ and openpyxl.__version__ and docx.__version__
 assert csdata.call("members")["rows"][0]["uid"]=="fixture"
 assert not Path("/var/run/docker.sock").exists()
 assert not any(key in os.environ for key in ("CS_DATABASE","DEEPSEEK_API_KEY","OPENAI_API_KEY","CS_TEST_TOKEN"))
@@ -54,7 +82,11 @@ print("isolation fixture passed")
         assert result["exit_code"]==0,result["output"]
         assert len(result["artifacts"])==1
         assert Path(result["artifacts"][0]).read_text()=='{"fixture": true}'
+        assert sample.read_text(encoding="utf-8")=="fixture-file-content"
+        assert sample.stat().st_mode & 0o222 == 0
+        assert sorted(item.name for item in files_root.iterdir())==["1234abcd-sample.txt","1234abcd-shot.png"]
         print("PASS: read-only reviewed source mount and function search; scoped broker, no inherited credentials, no Docker socket, read-only root, no network, cgroup memory/PID limits, artifact export")
+        print("PASS: read-only /files group-file mount (0444 readable, no writes, no new files) and pypdf/openpyxl/python-docx available")
         result=await sandbox.run("""import csdata
 csdata.configure_plot()
 import matplotlib.pyplot as plt

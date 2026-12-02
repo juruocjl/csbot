@@ -539,9 +539,10 @@ def _fake_sandbox() -> None:
     import ai_runtime.sandbox as sandbox_mod
 
     class FakeSandbox:
-        def __init__(self, gateway, artifacts: Path, source_root=None):
+        def __init__(self, gateway, artifacts: Path, source_root=None, files_root=None):
             self.gateway = gateway
             self.artifacts = artifacts
+            self.files_root = files_root
 
         async def run(self, code: str):
             SANDBOX_CODES.append(code)

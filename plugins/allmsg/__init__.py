@@ -14,6 +14,7 @@ from ..utils import getcard
 from ..utils import async_session_factory
 from ..utils import get_session, get_today_start_timestamp
 from ..utils import local_storage
+from ..utils.forward import send_or_forward_group_text
 
 require("models")
 from ..models import GroupMsg, ImgCacheInfo, GroupMember
@@ -336,6 +337,26 @@ async def insert_message(bot: Bot, mid: int, sid: str, timestamp: int, message: 
                 filehash = "error" + random.randbytes(32).hex()
 
             msglist.append(["imagev2", filehash, seg.data.get("sub_type", ""), seg.data.get("summary", "")])
+        elif seg.type == "forward":
+            # 合并转发只保存可再次打开的 forward_id，不落任何临时直链。
+            forward_id = str(seg.data.get("id") or seg.data.get("res_id") or "").strip()[:256]
+            msglist.append(["forwardv2", forward_id])
+            mhs = random.randbytes(32).hex()
+        elif seg.type == "file":
+            # 群文件只保存定位元数据；下载链接带短期签名，绝不入库。
+            raw_size = seg.data.get("file_size", seg.data.get("size", 0))
+            try:
+                file_size = max(0, int(raw_size or 0))
+            except (TypeError, ValueError):
+                file_size = 0
+            file_meta = {
+                "file_id": str(seg.data.get("file_id") or "").strip()[:512],
+                "file_name": str(seg.data.get("file") or seg.data.get("name") or "").strip()[:255],
+                "file_size": file_size,
+                "busid": seg.data.get("busid"),
+            }
+            msglist.append(["filev2", file_meta])
+            mhs = random.randbytes(32).hex()
         else:
             msglist.append([seg.type, ])
             mhs = random.randbytes(32).hex()
@@ -545,7 +566,8 @@ async def report_function(bot: Bot, message: GroupMessageEvent) -> None:
             result += "\n"
             result += await getcard(bot, gid, str(data[0]))
             result += f" {data[1][0]}/{data[1][1]}={data[1][0]/data[1][1]:.0f}"
-    await report.send(result)
+    await send_or_forward_group_text(
+        bot, gid, str(result), title="群聊 @ 回复耗时统计", node_nickname="群聊统计")
 
 def extra_plain_text(msg):
     result = ""

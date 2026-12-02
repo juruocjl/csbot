@@ -1,18 +1,18 @@
 {
   "version": 1,
   "files": {
-    "plugins/fudu/__init__.py": "c687d9d0bcd0e42b00f62f2c684b609a74503139d0cf01fad72f3bfd6b1259a9",
+    "plugins/fudu/__init__.py": "cb2fa0831e986808dfcdf4d33bb50fb3c7bde63259e02c5e4f15745d39fadd69",
     "plugins/fudu/config.py": "8f8849f0fe979ff3ee52f1580d5bb198deabc052942354d67a3fb73c4b4a9289",
-    "plugins/allmsg/__init__.py": "ea59b89ba6c868c7c79d8a0d6523ea4d4ec5f81df1d06e8ee81f53dabdb8cc9d",
+    "plugins/allmsg/__init__.py": "21fd42439df022781806f42ea36ce48b9654f71b6abd3b3d5032fc5691b4ebd7",
     "plugins/cs_db_val/__init__.py": "c08c2318ced2894d1a7caecb3ae3aa5cd2d52e887749a7c5e2a17609d6ea6b5b",
     "plugins/models/__init__.py": "620f1571af14e98471a7a6cb8fe2e79b0be7fab9b39531227d24ba089fbd0417",
     "plugins/utils/__init__.py": "ee8d274c92ddc06feaa97a92568bb98a8c81c802127d6cc0cfc055335c238389",
     "plugins/cs/__init__.py": "a40a771ea46638072ca24e234b671c5e9bbc1d8d8d0789dd5f5e1f43ccf9b37f",
-    "plugins/cs_report/__init__.py": "3e94d514450f198607d2fadf48f2d53413ed945392b8958fe72ba7ba0c0752a5",
-    "plugins/small_funcs/__init__.py": "3582c7b985dbcbdf1cb6a5ecc8c759bad2daa457c9fb3ac32116b7cd8a781ad3",
+    "plugins/cs_report/__init__.py": "e973746be39bd8d73d88cabba199e1c00978f5a3b4527dee97bbacc41680d4cc",
+    "plugins/small_funcs/__init__.py": "513b923390d83c6f0a5effd46f76427f38656ef24de19893b6cbb586b010cbf1",
     "plugins/time_location/__init__.py": "4bc2c8247321f2d471a644c568a0c316fe78c63753a2843c537cdbd7061caad5",
     "plugins/time_location/logic.py": "2ec872b11e1bf198bfdad929adaddadc06a8ddd480963b02e4247e8070a74e5f",
-    "ai_runtime/group.py": "177ed01f4f6709acb3af7e95ceaa2347fbc6e42bb2063a94bb2283563971a928",
+    "ai_runtime/group.py": "b71c5c2274025e47715f18c782db05d37092e93987ac0e5da3d5cd7aaf0291b3",
     "ai_runtime/mentions.py": "79ac9ea5edceffdad3d191125142778a5421ed0a88a681495bc578658770e338",
     "ai_runtime/queries.py": "efb3ae48817c33f1d52ba1ac7aa00483251202949488ed353c24a7749a6226ba"
   }

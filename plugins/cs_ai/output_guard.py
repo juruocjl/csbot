@@ -58,12 +58,36 @@ class QQOutputGuardResult:
     reason: str
 
 
+_EMPHASIS_BOLD = re.compile(r"\*\*(?=\S)([^\n]*?\S)\*\*")
+_EMPHASIS_STRIKE = re.compile(r"~~(?=\S)([^\n]*?\S)~~")
+_EMPHASIS_UNDERSCORE = re.compile(r"(?<![\w])__(?=\S)([^\n]*?\S)__(?![\w])")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# 标识符和算式不能被当成 Markdown：__init__/snake_case/2 * 3 * 4 保持原样。
+_SAFE_UNDERSCORE_EMPHASIS = re.compile(r"[^\x00-\x7f]|[\s，。！？；：、（）《》「」,.;:!?()\[\]\"'“”‘’—-]")
+
+
+def _strip_emphasis(normalized: str) -> str:
+    normalized = _EMPHASIS_BOLD.sub(r"\1", normalized)
+    normalized = _EMPHASIS_STRIKE.sub(r"\1", normalized)
+
+    def replace_underscore(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if _IDENTIFIER.fullmatch(inner):
+            return match.group(0)
+        if not _SAFE_UNDERSCORE_EMPHASIS.search(inner):
+            return match.group(0)
+        return inner
+
+    return _EMPHASIS_UNDERSCORE.sub(replace_underscore, normalized)
+
+
 def normalize_qq_plain_text(text: str) -> str:
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     normalized = re.sub(r"```[^\n]*\n?", "", normalized)
     normalized = re.sub(r"`([^`\n]+)`", r"\1", normalized)
     normalized = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", normalized)
     normalized = re.sub(r"https?://\S+", "[链接已省略]", normalized)
+    normalized = _strip_emphasis(normalized)
 
     lines: list[str] = []
     for line in normalized.splitlines():
