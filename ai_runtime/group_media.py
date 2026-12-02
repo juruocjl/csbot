@@ -50,7 +50,7 @@ SAFE_EXTENSIONS = {
 }
 
 RECORD_SQL = """
-SELECT g.id AS record_id, g.mid AS mid, g.sid AS sid, g.timestamp AS ts,
+SELECT g.id AS record_id, g.mid AS mid, g.sid AS sid, m.timestamp AS ts,
        g.data AS data, m.plain_text AS plain_text
 FROM groupmsg g JOIN chat_message_index m ON m.record_id = g.id
 WHERE m.record_id = :rid AND m.group_id = :gid
