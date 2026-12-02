@@ -1115,7 +1115,10 @@ class WatchStageManager:
         try:
             async with async_session_factory() as session:
                 async with session.begin():
-                    await db_upd._update_stats_card(steam_id, session, seasons=seasons)
+                    updated_seasons = await db_upd._update_stats_card(steam_id, session, seasons=seasons)
+                    if updated_seasons is not None:
+                        # 顺路探测切季后，本轮 extra_info 立即使用新赛季对。
+                        seasons = updated_seasons
         except TooFrequentError:
             try:
                 async with async_session_factory() as session:

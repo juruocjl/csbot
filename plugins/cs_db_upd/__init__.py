@@ -14,6 +14,8 @@ from ..utils import async_session_factory
 from ..utils import get_session
 require("runtime_config")
 from ..runtime_config import SeasonConfig, runtime_config
+require("nonebot_plugin_apscheduler")
+from nonebot_plugin_apscheduler import scheduler
 
 require("models")
 from ..models import MemberSteamID, SteamBaseInfo, SteamDetailInfo, SteamExtraInfo, MatchStatsPW, MatchStatsPWExtra, MatchStatsGP, MatchStatsGPExtra, SteamFaceitID, MatchStatsFaceit
@@ -23,6 +25,7 @@ from ..cs_db_val import db as db_val
 from sqlalchemy import select, delete, func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from datetime import datetime
 import time
 import json
 import math
@@ -33,6 +36,7 @@ from PIL import UnidentifiedImageError
 from io import BytesIO
 
 from .config import Config
+from .season_probe import detect_active_season_pair, should_advance_season
 
 __plugin_meta__ = PluginMetadata(
     name="cs_db_upd",
@@ -42,6 +46,9 @@ __plugin_meta__ = PluginMetadata(
 )
 
 config = get_plugin_config(Config)
+
+DETAIL_STATS_URL = "https://api.wmpvp.com/api/csgo/home/pvp/detailStats/v2"
+AUTO_SEASON_UPDATED_BY = "auto_season_probe"
 
 
 class TooFrequentError(Exception):
@@ -483,8 +490,10 @@ class DataManager:
             await session.merge(match_entry)
 
             try:
-                await self._update_stats_card(player['playerId'], session)
-                await self._update_extra_info(player['playerId'], session)
+                updated_seasons = await self._update_stats_card(player['playerId'], session)
+                await self._update_extra_info(
+                    player['playerId'], session, seasons=updated_seasons,
+                )
             except Exception as exc:
                 logger.warning(f"_update_match player update skipped mid={mid} player={player['playerId']} error={exc}")
         await self._update_match_extra(mid, session)
@@ -602,8 +611,10 @@ class DataManager:
             await session.merge(stats_entry)
             if not already_in_db:
                 try:
-                    await self._update_stats_card(player['playerId'], session)
-                    await self._update_extra_info(player['playerId'], session)
+                    updated_seasons = await self._update_stats_card(player['playerId'], session)
+                    await self._update_extra_info(
+                        player['playerId'], session, seasons=updated_seasons,
+                    )
                 except TooFrequentError as exc:
                     logger.warning(f"skip update_stats_card in update_matchgp: steamid={player['playerId']} reason={exc}")
                 except RuntimeError as exc:
@@ -737,19 +748,114 @@ class DataManager:
 
         await session.merge(detail_info)
 
-    async def _update_stats_card(
-        self, steamid: str, session: AsyncSession, interval: int = 600,
-        *, seasons: SeasonConfig | None = None,
-    ):
-        if seasons is None:
-            seasons = await runtime_config.get_seasons()
-        logger.info(f"获取具体信息 for SteamID: {steamid}")
-        url = "https://api.wmpvp.com/api/csgo/home/pvp/detailStats/v2"
+    async def _request_detail_stats(
+        self, steamid: str, season_id: str, header: dict[str, str],
+    ) -> dict:
+        """请求指定赛季的 ``detailStats/v2``，失败时抛 ``RuntimeError``。"""
         payload = {
             "mySteamId": config.cs_mysteam_id,
             "toSteamId": steamid,
-            "csgoSeasonId": seasons.current,
+            "csgoSeasonId": season_id,
         }
+        async with get_session().post(DETAIL_STATS_URL, headers=header, json=payload) as result:
+            data = await result.json()
+        if data.get("statusCode") != 0:
+            raise RuntimeError("爬取失败：" + str(data.get("errorMessage", "unknown")))
+        return data
+
+    async def _write_detected_season_pair(
+        self, configured: SeasonConfig, detected_current: str, detected_previous: str,
+    ) -> SeasonConfig | None:
+        """把探测到的赛季对写入热配置；失败只记 warning，不阻塞主流程。"""
+        try:
+            await runtime_config.set(
+                "cs_season_id", detected_current, AUTO_SEASON_UPDATED_BY,
+            )
+            await runtime_config.set(
+                "cs_last_season_id", detected_previous, AUTO_SEASON_UPDATED_BY,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[auto-season] 新赛季配置写入失败，保持 {configured.current}/{configured.previous}"
+                f"（检测到 {detected_current}/{detected_previous}）: {exc}"
+            )
+            # 两次 set 不是同一事务：若只写成功一半，尽量回滚到原赛季对，
+            # 避免“current 已前进、previous 仍旧”导致单调护栏不再修复。
+            try:
+                actual = await runtime_config.get_seasons()
+            except Exception as read_exc:
+                logger.warning(f"[auto-season] 回读赛季配置失败: {read_exc}")
+                return None
+            if actual != configured:
+                try:
+                    await runtime_config.set(
+                        "cs_season_id", configured.current, AUTO_SEASON_UPDATED_BY,
+                    )
+                    await runtime_config.set(
+                        "cs_last_season_id", configured.previous, AUTO_SEASON_UPDATED_BY,
+                    )
+                    logger.warning(
+                        f"[auto-season] 已回滚赛季配置为 "
+                        f"{configured.current}/{configured.previous}"
+                    )
+                except Exception as rollback_exc:
+                    logger.warning(f"[auto-season] 回滚赛季配置失败: {rollback_exc}")
+            return None
+        return SeasonConfig(current=detected_current, previous=detected_previous)
+
+    async def _probe_season_from_ladder(
+        self,
+        steamid: str,
+        data: dict,
+        seasons: SeasonConfig,
+        header: dict[str, str],
+        session: AsyncSession,
+    ) -> tuple[SeasonConfig, dict, bool]:
+        """顺路用本次响应里的 ``ladderScoreList`` 探测新赛季。
+
+        命中时热更新配置，并额外重拉一次新当前赛季数据（最多一次）；旧当前
+        赛季的响应正好是新上赛季数据时直接复用，避免额外请求。
+        """
+        ladder = (data.get("data") or {}).get("ladderScoreList")
+        pair = detect_active_season_pair(ladder)
+        if pair is None or not should_advance_season(seasons.current, pair[0]):
+            return seasons, data, False
+
+        updated = await self._write_detected_season_pair(seasons, pair[0], pair[1])
+        if updated is None:
+            return seasons, data, False
+
+        logger.info(
+            f"[auto-season] 顺路探测到完美新赛季，热更新 "
+            f"{seasons.current}/{seasons.previous} -> {updated.current}/{updated.previous} "
+            f"(steamid={steamid})"
+        )
+        old_data = data.get("data") or {}
+        old_season = str(old_data.get("seasonId") or "")
+        if old_season == updated.previous:
+            try:
+                await self._insert_detail_info(old_data, session)
+            except Exception as exc:
+                logger.warning(f"[auto-season] 旧当前赛季数据落库失败，跳过复用: {exc}")
+
+        await asyncio.sleep(0.2)
+        try:
+            data = await self._request_detail_stats(steamid, updated.current, header)
+        except Exception as exc:
+            logger.warning(
+                f"[auto-season] 新赛季 {updated.current} 数据重拉失败，本轮沿用旧响应，"
+                f"下一轮抓取生效: {exc}"
+            )
+        return updated, data, True
+
+    async def _update_stats_card(
+        self, steamid: str, session: AsyncSession, interval: int = 600,
+        *, seasons: SeasonConfig | None = None,
+    ) -> SeasonConfig | None:
+        """更新基础资料与详情；若顺路探测切季，返回本轮应立即使用的新赛季对。"""
+        if seasons is None:
+            seasons = await runtime_config.get_seasons()
+        logger.info(f"获取具体信息 for SteamID: {steamid}")
         header = {
             "appversion": "3.5.4.172",
             "token":config.cs_wmtoken
@@ -772,10 +878,12 @@ class DataManager:
                 ladderScore="[]"
             )
             result_info = await session.merge(record)
-        async with get_session().post(url,headers=header,json=payload) as result:
-            data = await result.json()
-        if data["statusCode"] != 0:
-            raise RuntimeError("爬取失败：" + data["errorMessage"])
+
+        data = await self._request_detail_stats(steamid, seasons.current, header)
+        seasons, data, switched = await self._probe_season_from_ladder(
+            steamid, data, seasons, header, session,
+        )
+
         if result_info.avatarlink != data["data"]["avatar"]:
             try:
                 async with get_session().get(data["data"]["avatar"]) as resp:
@@ -800,18 +908,42 @@ class DataManager:
         await asyncio.sleep(0.2)
         result_detail: SteamDetailInfo | None = await session.get(SteamDetailInfo, (steamid, seasons.previous))
         if result_detail == None:
-            payload = {
-                "mySteamId": config.cs_mysteam_id,
-                "toSteamId": steamid,
-                "csgoSeasonId": seasons.previous,
-            }
-            async with get_session().post(url,headers=header,json=payload) as result:
-                data = await result.json()
-            if data["statusCode"] != 0:
-                raise RuntimeError("上赛季爬取失败：" + data["errorMessage"])
-            await self._insert_detail_info(data["data"], session)
+            previous_data = await self._request_detail_stats(steamid, seasons.previous, header)
+            await self._insert_detail_info(previous_data["data"], session)
             await asyncio.sleep(0.2)
-    
+        return seasons if switched else None
+
+    async def probe_active_season(
+        self, *, now_utc: datetime | None = None,
+    ) -> tuple[str, str] | None:
+        """定时兜底：用 Bot 自己的 ``detailStats/v2`` 探测并热更新赛季对。
+
+        返回实际切换后的 ``(current, previous)``；无需切换时返回 ``None``。
+        """
+        steamid = str(config.cs_mysteam_id or "").strip()
+        if not steamid:
+            logger.warning("[auto-season] 定时探测跳过：cs_mysteam_id 未配置")
+            return None
+        seasons = await runtime_config.get_seasons()
+        header = {"appversion": "3.5.4.172", "token": config.cs_wmtoken}
+        data = await self._request_detail_stats(steamid, seasons.current, header)
+        pair = detect_active_season_pair(
+            (data.get("data") or {}).get("ladderScoreList"), now_utc=now_utc,
+        )
+        if pair is None or not should_advance_season(seasons.current, pair[0]):
+            logger.info(
+                f"[auto-season] 定时探测无新赛季，保持 {seasons.current}/{seasons.previous}"
+            )
+            return None
+        updated = await self._write_detected_season_pair(seasons, pair[0], pair[1])
+        if updated is None:
+            return None
+        logger.info(
+            f"[auto-season] 定时探测到新赛季，热更新 "
+            f"{seasons.current}/{seasons.previous} -> {updated.current}/{updated.previous}"
+        )
+        return updated.current, updated.previous
+
     async def _update_extra_info(
         self, steamid: str, session: AsyncSession, *, seasons: SeasonConfig | None = None,
     ):
@@ -900,14 +1032,28 @@ class DataManager:
                 async with async_session_factory() as session:
                     async with session.begin():
                         logger.info(f"update_stats stage=stats_card steamid={steamid}")
-                        await self._update_stats_card(steamid, session, seasons=seasons)
+                        updated_seasons = await self._update_stats_card(
+                            steamid, session, seasons=seasons,
+                        )
+                        if updated_seasons is not None:
+                            # 顺路探测到新赛季：本轮 extra_info / match_list 立即使用新赛季对。
+                            seasons = updated_seasons
                     async with session.begin():
                         logger.info(f"update_stats stage=extra_info steamid={steamid}")
                         await self._update_extra_info(steamid, session, seasons=seasons)
             except TooFrequentError as e:
                 logger.info(f"update_stats stage=stats_card skipped too frequent steamid={steamid} wait={e.wait_time}s")
+                try:
+                    seasons = await runtime_config.get_seasons()
+                except Exception:
+                    logger.warning(f"update_stats 回读赛季配置失败，沿用本轮快照 steamid={steamid}")
             except RuntimeError as e:
                 logger.warning(f"更新数据失败 {steamid} {e}")
+                try:
+                    # stats_card 可能已顺路切季后才失败；兜底回读，保证 match_list 不漏新赛季。
+                    seasons = await runtime_config.get_seasons()
+                except Exception:
+                    logger.warning(f"update_stats 回读赛季配置失败，沿用本轮快照 steamid={steamid}")
             except Exception:
                 logger.exception(f"update_stats unexpected error during profile refresh steamid={steamid}")
                 raise
@@ -1078,3 +1224,12 @@ async def handle_debug_update_match(args: Message = CommandArg()):
     await debug_update_match.finish(f"update_match 完成: mid={mid}, season={season}, changed={changed}")
   
 db = DataManager()
+
+
+@scheduler.scheduled_job("cron", hour="0,6,12,18", minute="5", id="cs_season_probe")
+async def probe_season_job():
+    """每 6 小时兜底探测一次，防止凌晨无人打局时切换不到新赛季。"""
+    try:
+        await db.probe_active_season()
+    except Exception as exc:
+        logger.warning(f"[auto-season] 定时探测失败，下一轮重试: {exc}")
