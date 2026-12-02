@@ -16,7 +16,7 @@ import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .persona import build_system_prompt, resolve_base_persona
+from .persona import TURN_STYLE_HINTS, build_system_prompt, resolve_base_persona
 from .source import source_snapshot
 from .usage import normalize_dsh_usage
 from .browser_fetch import fetch_page_with_browser
@@ -768,6 +768,9 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             # Persona follows the *final* route: an OpenAI breaker fallback to
             # DeepSeek must switch the dragon persona back to the fish one.
             active_base_persona=resolve_base_persona(base_persona,provider=effective_provider,model=effective_model)
+            if fallback_active and active_base_persona=="fish" and context:
+                context=context.replace(TURN_STYLE_HINTS["dragon"], TURN_STYLE_HINTS["fish"])
+                context=context.replace('"base_persona_this_turn": "dragon"', '"base_persona_this_turn": "fish"')
             system_prompt=build_system_prompt(active_base_persona)+f"\n当前接入的模型标识是 {effective_model}；问到具体型号时以此为准，不猜测其他版本。\n"
             if fallback_active:
                 # Honest capability downgrade: no original-image access, no image tools.

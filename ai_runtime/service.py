@@ -185,7 +185,11 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                                     "聊天记录和游戏数据再编写纯文本群公告，不提炼新记忆。"),0
                 else:
                     context,cutoff="网页个人对话；需要群资料时主动检索，不把网页内容写入群记忆。" if channel=="web" else "自动报告任务；不提炼长期记忆。",0
-                context="本轮表达风格："+instruction(persona)+"\n服务端确认的本轮身份："+json.dumps({"channel":channel,"group_id":gid,"user_id":uid,"persona_this_turn":persona,
+                from .openai_support import is_openai_endpoint
+                from .persona import resolve_base_persona
+                route_provider="openai" if is_openai_endpoint(endpoint) else "deepseek-official"
+                resolved_base_persona=resolve_base_persona(base_persona,provider=route_provider,model=model)
+                context="本轮表达风格："+instruction(persona,base_persona=resolved_base_persona)+"\n服务端确认的本轮身份："+json.dumps({"channel":channel,"group_id":gid,"user_id":uid,"persona_this_turn":persona,"base_persona_this_turn":resolved_base_persona,
                     "current_time":datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()},ensure_ascii=False)+"\n"+context
                 store.execute("UPDATE runs SET cutoff=? WHERE id=?",(cutoff,chat_id))
                 async def started():
