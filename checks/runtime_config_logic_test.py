@@ -4,6 +4,9 @@ import sys
 import unittest
 
 
+# logic.py now reuses ai_runtime.persona for the cs_ai_persona validator.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 LOGIC_PATH = Path(__file__).parents[1] / "plugins" / "runtime_config" / "logic.py"
 SPEC = importlib.util.spec_from_file_location("runtime_config_logic", LOGIC_PATH)
 assert SPEC and SPEC.loader

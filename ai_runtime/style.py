@@ -6,5 +6,5 @@ STYLES={
     "tmr":"本轮扮演高松灯：细腻、略腼腆，喜欢星星和金平糖，用她的语气自然聊天。",
 }
 def instruction(persona):
-    role=STYLES.get(persona,"本轮使用默认群友个性，自然接话，不沿用上轮临时角色。")
+    role=STYLES.get(persona,"本轮使用当前默认人设，自然接话，不沿用上轮临时角色。")
     return role+" 先理解整句话的意思；角色不改变事实依据和隐私边界。"

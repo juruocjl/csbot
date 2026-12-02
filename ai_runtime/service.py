@@ -123,7 +123,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
               search_url: str = "", search_api_key: str = "",
               aux_url: str = "", aux_api_key: str = "", aux_model: str = "",
               enable_image_gen: bool | None = None, usage_scene: str = "",
-              share_group_memory_readonly: bool = False):
+              share_group_memory_readonly: bool = False, base_persona: str = "auto"):
     store=state_store()
     row=register(chat_id,gid,uid,prompt,channel,conversation)
     if row["status"]=="completed": return row["response"]
@@ -229,6 +229,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                     usage_scene=effective_usage_scene,enable_image_gen=effective_image_gen,
                     session_title=session_title(channel,gid,uid),
                     files_dir=turn_files,
+                    base_persona=base_persona,
                     on_usage=lambda item: record_usage_for_run(store,run_id=chat_id,channel=channel,group_id=gid,item=item,publish_fn=publish))
                 output="\n\n".join(item["content"] for item in result["messages"])
                 if not output.strip():

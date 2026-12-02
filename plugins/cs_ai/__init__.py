@@ -83,6 +83,7 @@ __plugin_meta__ = PluginMetadata(
 config = get_plugin_config(Config)
 runtime_config.register_default("cs_ai_model", config.cs_ai_model)
 runtime_config.register_default("cs_ai_blocked_users", [])
+runtime_config.register_default("cs_ai_persona", "auto")
 
 GROUP_RANKING_RESULT_LIMIT = 10
 AI_FORWARD_MIN_CHARS = DEFAULT_FORWARD_MIN_CHARS
@@ -1084,6 +1085,8 @@ aiaskxhs = on_command("aixhs", rule=_human_group, priority=10, block=True)
 
 aiasktmr = on_command("aitmr", rule=_human_group, priority=10, block=True)
 
+ai_persona = on_command("ai人设", aliases={"切换人设"}, rule=_human_group, priority=10, block=True)
+
 
 
 async def _explicitly_called(bot: Bot, event: GroupMessageEvent) -> bool:
@@ -1130,6 +1133,7 @@ async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_i
     if config.cs_ai_engine != "dsh":
         raise ValueError("旧 AI 引擎已停用；CS_AI_ENGINE 必须为 dsh")
     model_name = await runtime_config.get("cs_ai_model")
+    base_persona = await runtime_config.get("cs_ai_persona")
     from ai_runtime.events import publish
     from ai_runtime.store import state_store
     from ai_runtime.usage import record_usage_for_run
@@ -1161,7 +1165,8 @@ async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_i
         aux_url=config.cs_ai_aux_url,aux_api_key=config.cs_ai_aux_api_key,
         aux_model=config.cs_ai_aux_model,enable_image_gen=enable_image_gen,
         usage_scene=usage_scene,
-        share_group_memory_readonly=share_group_memory_readonly)
+        share_group_memory_readonly=share_group_memory_readonly,
+        base_persona=base_persona)
 
 
 def _ai_chat_link(chat_id: str) -> str:
@@ -1345,3 +1350,25 @@ async def aiasktmr_function(bot: Bot, message: GroupMessageEvent, args: Message 
     if response is None:
         await aiasktmr.finish()
     await aiasktmr.finish(response)
+
+
+@ai_persona.handle()
+async def ai_persona_function(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    from .persona_command import handle_persona_command, is_persona_admin
+    try:
+        superuser = bool(await SUPERUSER(bot, event))
+    except Exception:
+        superuser = False
+    admin = await is_persona_admin(event, superuser=superuser)
+    provider = "openai" if is_openai_endpoint(config.cs_ai_url) else "deepseek-official"
+    reply = await handle_persona_command(
+        args.extract_plain_text(),
+        read_mode=lambda: runtime_config.get("cs_ai_persona"),
+        read_model=lambda: runtime_config.get("cs_ai_model"),
+        provider=provider,
+        is_admin=admin,
+        write_mode=lambda value, updated_by: runtime_config.set(
+            "cs_ai_persona", value, updated_by=updated_by),
+        updated_by=str(event.get_user_id()),
+    )
+    await ai_persona.finish(reply)

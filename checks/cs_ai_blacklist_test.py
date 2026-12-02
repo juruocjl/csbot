@@ -16,6 +16,7 @@ import types
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 PLUGIN_PATH = REPO / "plugins" / "cs_ai" / "__init__.py"
 LOGIC_PATH = REPO / "plugins" / "runtime_config" / "logic.py"
 

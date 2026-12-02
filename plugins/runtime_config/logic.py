@@ -17,9 +17,12 @@ from pydantic import (
     ValidationError,
 )
 
+from ai_runtime.persona import normalize_persona_setting
+
 
 SeasonId = Annotated[str, Field(pattern=r"^S[1-9][0-9]*$", max_length=20)]
 AIModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+BasePersonaSetting = Annotated[str, AfterValidator(normalize_persona_setting)]
 TimeLocationName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 TimeZoneName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 TimeLocations = Annotated[dict[TimeLocationName, TimeZoneName], Field(max_length=50)]
@@ -189,6 +192,17 @@ DEFINITIONS: dict[str, RuntimeConfigDefinition] = {
         description="AI 对话、记忆整理和自动摘要使用的主模型。保存后下一次 AI 请求生效。",
         annotation=AIModelName,
         default="gpt-6.2-sol",
+        value_type="string",
+    ),
+    "cs_ai_persona": RuntimeConfigDefinition(
+        key="cs_ai_persona",
+        name="AI 基础人设",
+        description=(
+            "AI 默认基础人设：auto（随模型自动：OpenAI/GPT→GPT白龙娘，DeepSeek→大肥鱼）、"
+            "fish（大肥鱼）、dragon（GPT白龙娘）"
+        ),
+        annotation=BasePersonaSetting,
+        default="auto",
         value_type="string",
     ),
     "cs_ai_blocked_users": RuntimeConfigDefinition(

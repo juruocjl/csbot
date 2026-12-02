@@ -9,7 +9,7 @@
     "plugins/utils/__init__.py": "ee8d274c92ddc06feaa97a92568bb98a8c81c802127d6cc0cfc055335c238389",
     "plugins/cs/__init__.py": "a40a771ea46638072ca24e234b671c5e9bbc1d8d8d0789dd5f5e1f43ccf9b37f",
     "plugins/cs_report/__init__.py": "e973746be39bd8d73d88cabba199e1c00978f5a3b4527dee97bbacc41680d4cc",
-    "plugins/small_funcs/__init__.py": "513b923390d83c6f0a5effd46f76427f38656ef24de19893b6cbb586b010cbf1",
+    "plugins/small_funcs/__init__.py": "6d5d12ea904f1d9f62049373a6e97d9c6326f6f9c3a8f511356abb70bd3ca688",
     "plugins/time_location/__init__.py": "4bc2c8247321f2d471a644c568a0c316fe78c63753a2843c537cdbd7061caad5",
     "plugins/time_location/logic.py": "2ec872b11e1bf198bfdad929adaddadc06a8ddd480963b02e4247e8070a74e5f",
     "ai_runtime/group.py": "b71c5c2274025e47715f18c782db05d37092e93987ac0e5da3d5cd7aaf0291b3",
