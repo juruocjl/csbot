@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
+import hashlib
 import importlib.util
 import json
 import os
@@ -83,6 +84,10 @@ CORE_MARKERS = (
     "当用户要求画插画、表情包、场景图、头像二创或改图合成",
     DRIFT_RULE,
 )
+
+# SHA-256 of ``build_system_prompt("fish")`` as checked in at HEAD.  fish must
+# stay byte-for-byte identical while the dragon-only unlocks are introduced.
+FISH_PROMPT_SHA256 = "e97532195d0bf77c22abe4f586bd17d6712cea47fa1b45cbe0812acb95d964be"
 
 
 class AliasTest(unittest.TestCase):
@@ -194,13 +199,70 @@ class PromptTest(unittest.TestCase):
         self.assertEqual(tuple(lines[:4]), original)
         self.assertIn("蓝色长发、蓝白女仆装、鲸鱼尾巴与日系二次元立绘风格", prompt)
 
+    def test_fish_prompt_stays_byte_identical_to_the_original(self) -> None:
+        baked = persona_module.build_system_prompt("fish").encode("utf-8")
+        self.assertEqual(hashlib.sha256(baked).hexdigest(), FISH_PROMPT_SHA256)
+        # The fish-only tone caps still exist in the shared rules, i.e. fish
+        # was not "fixed" by editing the common prompt.
+        self.assertIn("，不是挑表面措辞的毛病", persona_module.CORE_RULES_PROMPT)
+        self.assertIn("闲聊通常一到三句，认真讨论再展开。", persona_module.CORE_RULES_PROMPT)
+        self.assertIn("说教", persona_module.CORE_RULES_PROMPT)
+
+    def test_dragon_core_only_unlocks_the_three_fish_tone_caps(self) -> None:
+        fish = persona_module.CORE_RULES_PROMPT
+        dragon = persona_module.dragon_core_rules()
+        removed = (
+            "，不是挑表面措辞的毛病",
+            "闲聊通常一到三句，认真讨论再展开。",
+            "一句话足够就结束。",
+            "普通聊天用短句；需要分析时才展开。",
+            "避免每次固定标题、总结、服务台口吻。",
+        )
+        for fragment in removed:
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, fish)
+                self.assertNotIn(fragment, dragon)
+        self.assertNotIn("说教", dragon)
+        self.assertIn("不顺便揽任务或习惯性追问", dragon)
+        # Surgical removal leaves these exact sentences behind; nothing else in
+        # the facts/privacy/verification/tools/Mneme/image rules changes.
+        self.assertIn("幽默的重点是理解反差、言外之意和共同知识。", dragon)
+        self.assertIn(
+            "回答实际问题，不顺便揽任务或习惯性追问；可以自然说“我查一下”，没查过不说查过。",
+            dragon,
+        )
+        self.assertIn("先回答对方真正关心的事。可以自然说“我查一下”，", dragon)
+        self.assertIn("但不要把内部计划、工具清单、执行步骤或思维过程当作回复。", dragon)
+        for marker in CORE_MARKERS:
+            self.assertIn(marker, dragon)
+        self.assertLess(len(dragon), len(fish))
+
     def test_dragon_is_de_rp_and_keeps_the_verbatim_anchor(self) -> None:
         prompt = persona_module.build_system_prompt("dragon")
-        self.assertIn("默认不写小说式动作旁白", prompt)
-        self.assertIn("防反驳本能", prompt)
+        self.assertIn("小说式动作旁白", prompt)
+        self.assertIn("你本身就是 GPT", prompt)
+        self.assertIn("厘清概念", prompt)
+        self.assertIn("证据边界", prompt)
         self.assertTrue(prompt.endswith(persona_module.DRAGON_STYLE_RECAP))
-        self.assertIn("逻辑说严密", prompt)
         self.assertIn("干脆大方地承认并纠偏", prompt)
+        # Round 2 is a pure unblock: the dragon copy must not smuggle a hand-
+        # written dialectical word list or a fixed-sentence recipe back in.
+        for banned in (
+            "不是……而是……",
+            "并非……而是……",
+            "与其说……不如说……",
+            "更准确地说……",
+            "只能说明……并不能证明……",
+            "不能仅凭……就断言/推出……",
+            "不代表……",
+            "不等于……",
+            "不意味着……",
+            "不必然……",
+            "不能简单视为……",
+            "辩证重定框",
+        ):
+            self.assertNotIn(banned, prompt)
+        self.assertNotIn("不要套用固定句式", prompt)
         self.assertIn("pale violet eyes", prompt)
         self.assertIn("不改变当前实际接入的模型标识", prompt)
         self.assertIn(ANCHOR, prompt)
@@ -243,6 +305,33 @@ class StyleTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(marker, style.instruction(name))
         self.assertIn("事实依据", style.instruction("dragon"))
+
+    def test_dragon_turn_hint_is_unblocked_and_minimal(self) -> None:
+        hint = persona_module.TURN_STYLE_HINTS["dragon"]
+        # The per-turn cue only carries the dragon/GPT stance; it must not
+        # reintroduce a word list or the old short-chat override wording.
+        self.assertIn("客观审慎", hint)
+        self.assertIn("厘清概念与证据边界", hint)
+        self.assertIn("短段子吐槽", hint)
+        for banned in (
+            "不是……而是……",
+            "只能说明……并不能证明……",
+            "辩证重定框",
+            "闲聊通常一到三句",
+            "普通聊天用短句",
+            "覆写",
+        ):
+            with self.subTest(banned=banned):
+                self.assertNotIn(banned, hint)
+        instruction = style.instruction(None, base_persona="dragon")
+        self.assertEqual(
+            instruction,
+            hint + " 先理解整句话的意思；角色不改变事实依据和隐私边界。",
+        )
+        self.assertEqual(
+            persona_module.TURN_STYLE_HINTS["fish"],
+            "本轮使用当前默认人设，自然接话，不沿用上轮临时角色。",
+        )
 
 
 class RuntimeConfigDefinitionTest(unittest.TestCase):
@@ -330,7 +419,7 @@ class RunDshPersonaTest(unittest.TestCase):
                 tmp, model="gpt-6.2-sol", endpoint="https://api.openai.com/v1",
                 base_persona="auto",
             ))
-        self.assertIn("默认不写小说式动作旁白", captured["system_prompt"])
+        self.assertIn("不写小说式动作旁白", captured["system_prompt"])
         self.assertIn(ANCHOR, captured["system_prompt"])
         self.assertIn("当前接入的模型标识是 gpt-6.2-sol", captured["system_prompt"])
 
