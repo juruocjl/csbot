@@ -197,9 +197,10 @@ class PromptTest(unittest.TestCase):
     def test_dragon_is_de_rp_and_keeps_the_verbatim_anchor(self) -> None:
         prompt = persona_module.build_system_prompt("dragon")
         self.assertIn("默认不写小说式动作旁白", prompt)
-        self.assertIn("重话术逻辑不靠演", prompt)
-        self.assertIn("不是 A，而是 B", prompt)
-        self.assertIn("立刻干脆礼貌地承认并纠偏", prompt)
+        self.assertIn("随当下语境自由发挥", prompt)
+        self.assertTrue(prompt.endswith(persona_module.DRAGON_STYLE_RECAP))
+        self.assertIn("辩证重构", prompt)
+        self.assertIn("干脆大方地承认并纠偏", prompt)
         self.assertIn("pale violet eyes", prompt)
         self.assertIn("不改变当前实际接入的模型标识", prompt)
         self.assertIn(ANCHOR, prompt)
