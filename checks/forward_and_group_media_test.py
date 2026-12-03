@@ -5,6 +5,7 @@
 由规划实例在线上复测。
 """
 import ast
+import base64
 import importlib.util
 import ipaddress
 import json
@@ -908,6 +909,121 @@ class ReadForwardTest(GroupMediaBase):
         result = await media.read_forward(21, fetch_images=True)
         self.assertIn("image_error", result["nodes"][0]["images"][0])
         self.assertEqual(result["node_count"], 1)
+
+    async def test_forward_image_without_rkey_uses_inline_base64(self):
+        encoded = base64.b64encode(png_bytes()).decode("ascii")
+        broken_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&spec=0"
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [{"type": "image", "data": {
+                "url": broken_url, "file": "866A.jpg", "base64": encoded}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map)
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertEqual(image["full_status"], "available")
+        self.assertTrue(Path(image["full_path"]).is_file())
+        # 缺 rkey 时不应再白跑一次必败的公网下载。
+        self.assertFalse(stub.calls)
+        # 读取时必须向 llbot 索取内联 base64。
+        self.assertTrue(bot.calls[0][1]["image_base64"])
+
+    async def test_forward_image_base64_is_kept_for_later_download(self):
+        encoded = base64.b64encode(png_bytes()).decode("ascii")
+        broken_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&spec=0"
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [{"type": "image", "data": {
+                "url": broken_url, "file": "866A.jpg", "base64": encoded}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map)
+        result = await media.read_forward(21)
+        # base64 只留在 _forward_media 里，不进入返回体撑大上下文。
+        self.assertNotIn(base64.b64encode(png_bytes()).decode("ascii")[:48], json.dumps(result))
+        ref = result["nodes"][0]["images"][0]["forward_ref"]
+        downloaded = await media.download_group_file(forward_ref=ref)
+        self.assertEqual(downloaded["full_status"], "available")
+        self.assertTrue(Path(downloaded["full_path"]).is_file())
+        self.assertFalse(stub.calls)
+
+    async def test_forward_image_download_failure_falls_back_to_base64(self):
+        encoded = base64.b64encode(png_bytes()).decode("ascii")
+        stale_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=stale"
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [{"type": "image", "data": {
+                "url": stale_url, "file": "EBA0.jpg", "base64": encoded}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map, payloads={stale_url: ValueError("HTTP 400")})
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertEqual(image["full_status"], "available")
+        self.assertEqual([call[0] for call in stub.calls], [stale_url])
+
+    async def test_forward_image_invalid_base64_is_reported(self):
+        broken_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&spec=0"
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [{"type": "image", "data": {
+                "url": broken_url, "file": "bad.jpg", "base64": "!!!not-base64!!!"}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map)
+        result = await media.read_forward(21, fetch_images=True)
+        self.assertIn("image_error", result["nodes"][0]["images"][0])
+        self.assertEqual(result["node_count"], 1)
+        self.assertFalse(stub.calls)
+
+    def test_forward_image_base64_validation(self):
+        media, host, bot, stub = self.make_forward_media([["forward"]], {})
+        with self.assertRaisesRegex(ValueError, "数据无效"):
+            media._store_forward_image_base64("!!!not-base64!!!")
+        with self.assertRaisesRegex(ValueError, "数据为空"):
+            media._store_forward_image_base64("   ")
+        with self.assertRaisesRegex(ValueError, "格式不受支持"):
+            media._store_forward_image_base64(
+                base64.b64encode(b"<html><body>not an image</body></html>").decode("ascii"))
+        with patch.object(MEDIA, "MAX_FORWARD_IMAGE_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "大小上限"):
+                media._store_forward_image_base64(
+                    base64.b64encode(png_bytes()).decode("ascii"))
+        with patch.object(MEDIA, "MAX_FORWARD_IMAGE_B64_CHARS", 8):
+            with self.assertRaisesRegex(ValueError, "base64 数据超限"):
+                media._store_forward_image_base64(
+                    base64.b64encode(png_bytes()).decode("ascii"))
+        data_url = "data:image/png;base64," + base64.b64encode(png_bytes()).decode("ascii")
+        self.assertEqual(media._store_forward_image_base64(data_url)["full_status"], "available")
+
+    def test_forward_url_lacks_rkey(self):
+        self.assertTrue(MEDIA._forward_url_lacks_rkey(""))
+        self.assertTrue(MEDIA._forward_url_lacks_rkey(
+            "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=x&spec=0"))
+        self.assertTrue(MEDIA._forward_url_lacks_rkey(
+            "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=x"))
+        self.assertFalse(MEDIA._forward_url_lacks_rkey(
+            "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=x&rkey=abc"))
+        self.assertFalse(MEDIA._forward_url_lacks_rkey(
+            "https://gchat.qpic.cn/gchatpic_new/0/0-0-ABC/0"))
+
+    async def test_onebot_content_nodes_are_parsed(self):
+        encoded = base64.b64encode(png_bytes()).decode("ascii")
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"nickname": "群友", "user_id": 7}, "time": 1700000001,
+             "content": [
+                 {"type": "text", "data": {"text": "真实形态"}},
+                 {"type": "image", "data": {
+                     "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&spec=0",
+                     "file": "866A.jpg", "base64": encoded}},
+             ], "message_format": "array", "message_type": "group"},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map)
+        result = await media.read_forward(21, fetch_images=True)
+        node = result["nodes"][0]
+        self.assertEqual(node["text"], "真实形态")
+        self.assertEqual(node["sender_name"], "群友")
+        self.assertEqual(node["time"], 1700000001)
+        self.assertEqual(node["images"][0]["full_status"], "available")
+        self.assertFalse(stub.calls)
 
     async def test_legacy_forward_without_id_uses_record_mid(self):
         forward_map = {"111": {"messages": [text_node(1, "A", "旧转发")]}}

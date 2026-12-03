@@ -6,6 +6,8 @@ forward_ref 这类引用，不能指定别的群。文件内容与转发文字�
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from datetime import datetime, timezone
 from io import BytesIO
 import ipaddress
@@ -16,7 +18,7 @@ from pathlib import Path
 import re
 import socket
 import uuid
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import aiohttp
 from PIL import Image
@@ -26,6 +28,8 @@ MAX_FILE_BYTES = 20 * 1024**2
 MAX_FILES_PER_TURN = 4
 MAX_TURN_BYTES = 32 * 1024**2
 MAX_FORWARD_IMAGE_BYTES = 16 * 1024**2
+# llbot 侧内联的单图上限是 8 MiB，base64 会膨胀 4/3，这里留出对齐与余量。
+MAX_FORWARD_IMAGE_B64_CHARS = ((MAX_FORWARD_IMAGE_BYTES + 2) // 3) * 4
 MAX_FORWARD_IMAGE_PIXELS = 64_000_000
 MAX_FORWARD_IMAGES = 4
 MAX_FORWARD_NODES = 100
@@ -217,6 +221,20 @@ def _image_suffix(content: bytes) -> str | None:
     return None
 
 
+def _forward_url_lacks_rkey(url: str) -> bool:
+    """appid=1406/1407 的 NT 媒体地址缺 rkey 时必然 400，可直接跳过公网下载。"""
+    if not url:
+        return True
+    try:
+        query = parse_qs(urlsplit(url).query)
+    except ValueError:
+        return False
+    appid = (query.get("appid") or [""])[0]
+    if appid not in ("1406", "1407"):
+        return False
+    return not (query.get("rkey") or [""])[0]
+
+
 def _decode_preview(content: bytes) -> tuple[str, bool] | None:
     head = content[:8192]
     if b"\x00" in head:
@@ -299,6 +317,9 @@ def _node_parts(node: dict) -> tuple[dict, dict, list]:
     sender = node.get("sender") if isinstance(node.get("sender"), dict) else {}
     data = node.get("data") if isinstance(node.get("data"), dict) else {}
     payload = node.get("message")
+    if not isinstance(payload, list):
+        # OneBot11 / llbot 的 get_forward_msg 节点把消息段放在 content，节点内嵌转发才放 data.content。
+        payload = node.get("content")
     if not isinstance(payload, list):
         for candidate in (data.get("content"), data.get("message")):
             if isinstance(candidate, list):
@@ -616,10 +637,45 @@ class GroupMedia:
 
     async def _load_forward_image(self, media: dict) -> dict:
         url = str(media.get("url") or "")
+        encoded = str(media.get("base64") or "")
+        if encoded and _forward_url_lacks_rkey(url):
+            # 缺 rkey 的公网下载必然 400；llbot 原生取到的 base64 直接命中，省一次必败请求。
+            return await asyncio.to_thread(self._store_forward_image_base64, encoded)
         if not url:
+            if encoded:
+                return await asyncio.to_thread(self._store_forward_image_base64, encoded)
             raise ValueError("转发图片没有可用下载地址")
-        content, _ = await download_bounded_url(url, max_bytes=MAX_FORWARD_IMAGE_BYTES)
+        try:
+            content, _ = await download_bounded_url(url, max_bytes=MAX_FORWARD_IMAGE_BYTES)
+        except Exception:
+            if not encoded:
+                raise
+            return await asyncio.to_thread(self._store_forward_image_base64, encoded)
         return await asyncio.to_thread(self._store_private_image, content)
+
+    def _store_forward_image_base64(self, encoded: str) -> dict:
+        """解码 llbot 内联的 base64；大小、格式、落盘全部复用现有安全校验链。"""
+        payload = "".join(str(encoded or "").split())
+        if not payload:
+            raise ValueError("转发图片 base64 数据为空")
+        if len(payload) > MAX_FORWARD_IMAGE_B64_CHARS:
+            raise ValueError("转发图片 base64 数据超限")
+        if payload.startswith("data:"):
+            header, sep, body = payload.partition(",")
+            if not sep or ";base64" not in header.lower():
+                raise ValueError("转发图片 base64 数据无效")
+            payload = body
+        try:
+            content = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("转发图片 base64 数据无效") from None
+        if not content:
+            raise ValueError("转发图片 base64 数据为空")
+        if len(content) > MAX_FORWARD_IMAGE_BYTES:
+            raise ValueError("转发图片超过大小上限")
+        if _image_suffix(content) is None:
+            raise ValueError("转发图片格式不受支持")
+        return self._store_private_image(content)
 
     def _store_private_image(self, content: bytes) -> dict:
         if getattr(self.host, "cache", None) is None:
@@ -716,7 +772,8 @@ class GroupMedia:
         bot = await self._bot()
         try:
             async with asyncio.timeout(15):
-                return await bot.call_api("get_forward_msg", message_id=value)
+                # 让 llbot 顺带把转发图片经原生通道取成本地 base64（旧版 llbot 会忽略该参数）。
+                return await bot.call_api("get_forward_msg", message_id=value, image_base64=True)
         except Exception:
             return None
 
@@ -826,8 +883,14 @@ class GroupMedia:
         ref = f"fwdimg_{self._media_seq}"
         url = str(data.get("url") or "")[:2048]
         summary = str(data.get("summary") or data.get("file") or "")[:200]
+        encoded = data.get("base64")
+        if not isinstance(encoded, str):
+            encoded = ""
+        encoded = encoded.strip()
+        if len(encoded) > MAX_FORWARD_IMAGE_B64_CHARS:
+            encoded = ""
         self._forward_media[ref] = {
-            "kind": "image", "url": url,
+            "kind": "image", "url": url, "base64": encoded,
             "file": str(data.get("file") or "")[:512], "summary": summary,
         }
         return {"forward_ref": ref, "summary": summary or "图片"}
