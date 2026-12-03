@@ -12,6 +12,7 @@ require("utils")
 from ..utils import avatar_dir
 from ..utils import async_session_factory
 from ..utils import get_session
+from ..utils import ensure_avatar
 require("runtime_config")
 from ..runtime_config import SeasonConfig, runtime_config
 require("nonebot_plugin_apscheduler")
@@ -31,9 +32,6 @@ import json
 import math
 import random
 import asyncio
-from PIL import Image
-from PIL import UnidentifiedImageError
-from io import BytesIO
 
 from .config import Config
 from .season_probe import detect_active_season_pair, should_advance_season
@@ -884,23 +882,19 @@ class DataManager:
             steamid, data, seasons, header, session,
         )
 
-        if result_info.avatarlink != data["data"]["avatar"]:
-            try:
-                async with get_session().get(data["data"]["avatar"]) as resp:
-                    image_data = await resp.read()
-                # 缩小图片到128*128
-                img = Image.open(BytesIO(image_data))
-                img_small = img.resize((128, 128), Image.Resampling.LANCZOS)
-                img_small.save(avatar_dir / f"{steamid}.png", "PNG")
-            except UnidentifiedImageError:
-                logger.warning(f"头像格式无法识别，跳过头像保存: {steamid} {data['data']['avatar']}")
-            except Exception as exc:
-                logger.warning(f"头像下载或保存失败，跳过头像保存: {steamid}, {exc}")
+        avatar_url = (data["data"].get("avatar") or "").strip()
+        avatar_changed = result_info.avatarlink != avatar_url
+        if avatar_url:
+            # 链接变化要换图；链接没变但本地缓存缺失（迁移/历史失败残留）同样要补下载。
+            if avatar_changed or not (avatar_dir / f"{steamid}.png").exists():
+                if await ensure_avatar(steamid, avatar_url, force=avatar_changed):
+                    result_info.avatarlink = avatar_url
+        else:
+            result_info.avatarlink = ""
         result_info.name = data["data"]["name"]
 
         result_info.name = data["data"]["name"]
         result_info.updateTime = int(time.time())
-        result_info.avatarlink = data["data"]["avatar"]
         result_info.ladderScore = json.dumps(data["data"]["ladderScoreList"])
 
         await session.merge(result_info)

@@ -4,7 +4,7 @@ from nonebot import require
 
 require("utils")
 from ..utils import avatar_dir
-from ..utils import output, path_to_file_url, screenshot_html_to_png
+from ..utils import output, path_to_file_url, screenshot_html_to_png, ensure_avatar
 
 require("cs_db_val")
 from ..cs_db_val import MatchStatsPW, SteamBaseInfo, SteamDetailInfo, MatchStatsPWExtra
@@ -211,6 +211,8 @@ async def gen_matches_image(datas: list[MatchStatsPW], data_extra: list[MatchSta
     return img
 
 async def gen_stats_image(baseinfo: SteamBaseInfo, detailinfo: SteamDetailInfo):
+    # 本地缓存缺失时先补下载（迁移遗留、历史下载失败），否则卡片头像会空白。
+    await ensure_avatar(baseinfo.steamid, baseinfo.avatarlink, timeout=8.0)
     html = data_content
     html = html.replace("_avatar_", path_to_file_url(avatar_dir / f"{baseinfo.steamid}.png"))
     html = html.replace("_name_", normalize('NFKC', baseinfo.name))

@@ -6,11 +6,13 @@ from nonebot import require
 
 from typing import overload
 import base64
+from io import BytesIO
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 import datetime
 import time
 import aiohttp
 import os
+from PIL import Image
 from ai_runtime.screenshot_browser import screenshot_browser
 import asyncio
 from pathlib import Path
@@ -144,6 +146,85 @@ def get_session() -> aiohttp.ClientSession:
 def path_to_file_url(path: str | Path) -> str:
     absolute_path = os.path.abspath(str(path))
     return 'file://' + absolute_path
+
+
+# 完美/CDN 头像对无 Referer、无 UA 的请求会返回 403 HTML，导致 Pillow 无法识别。
+AVATAR_REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.wmpvp.com/",
+    "Accept": "image/avif,image/webp,image/apng,image/png,image/jpeg,*/*;q=0.8",
+}
+
+# 同一 SteamID 的并发补图只下载一次，避免 /查看数据 连续触发重复请求。
+_avatar_locks: dict[str, asyncio.Lock] = {}
+# 失败冷却：死链/被墙的头像不在每次渲染时重试，避免每次 /查看数据 都等满超时。
+AVATAR_RETRY_COOLDOWN = 600.0
+_avatar_failed_at: dict[str, float] = {}
+
+
+async def download_avatar(steamid: str, url: str | None, *, timeout: float = 15.0) -> bool:
+    """下载并缓存头像到 imgs/avatar/{steamid}.png；失败返回 False 且不留下残缺文件。"""
+    if not steamid or not url:
+        return False
+    target = avatar_dir / f"{steamid}.png"
+    temp = avatar_dir / f".{steamid}.png.tmp"
+    try:
+        async with asyncio.timeout(timeout):
+            async with get_session().get(url, headers=AVATAR_REQUEST_HEADERS) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"HTTP {resp.status} ({resp.headers.get('Content-Type', 'unknown')})"
+                    )
+                payload = await resp.read()
+        image = Image.open(BytesIO(payload))
+        image.load()  # 强制解码，HTML/截断内容在这里直接失败，而不是等到渲染
+        image.resize((128, 128), Image.Resampling.LANCZOS).save(temp, "PNG")
+        os.replace(temp, target)
+        return True
+    except Exception as exc:
+        logger.warning(f"头像下载失败，跳过头像保存: {steamid}, {type(exc).__name__}: {exc}")
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+async def ensure_avatar(
+    steamid: str, url: str | None, *, timeout: float = 10.0, force: bool = False,
+) -> bool:
+    """本地已有头像时直接返回 True，缺失时才下载（修复历史缓存缺口）。
+
+    ``force=True`` 用于头像链接已变更：即使本地存在旧图也要覆盖重下。
+    """
+    if not steamid or not url:
+        return False
+    if not force and (avatar_dir / f"{steamid}.png").exists():
+        return True
+    if not force:
+        failed_at = _avatar_failed_at.get(steamid)
+        if failed_at is not None and time.monotonic() - failed_at < AVATAR_RETRY_COOLDOWN:
+            return False
+    lock = _avatar_locks.setdefault(steamid, asyncio.Lock())
+    try:
+        async with lock:
+            if not force and (avatar_dir / f"{steamid}.png").exists():
+                return True
+            ok = await download_avatar(steamid, url, timeout=timeout)
+        if ok:
+            _avatar_failed_at.pop(steamid, None)
+        else:
+            if len(_avatar_failed_at) > 4096:
+                _avatar_failed_at.clear()
+            _avatar_failed_at[steamid] = time.monotonic()
+        return ok
+    finally:
+        if not lock.locked():
+            _avatar_locks.pop(steamid, None)
+
 
 def local_record_segment(path: str | Path) -> MessageSegment:
     data = Path(path).read_bytes()
