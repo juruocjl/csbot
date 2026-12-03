@@ -33,6 +33,7 @@ from typing import Awaitable, Callable
 from pathlib import Path
 import random
 import json
+import html
 import asyncio
 import base64
 import math
@@ -131,6 +132,20 @@ class DataManager:
             result = await session.execute(stmt)
             row_id = result.scalar()
             return row_id if row_id is not None else -1
+
+    async def get_groupmsg_data(self, record_id: int) -> bytes | None:
+        async with async_session_factory() as session:
+            row = await session.get(GroupMsg, record_id)
+            return bytes(row.data) if row is not None and row.data is not None else None
+
+    async def update_groupmsg_data(self, record_id: int, data_bytes: bytes) -> bool:
+        async with async_session_factory() as session:
+            async with session.begin():
+                row = await session.get(GroupMsg, record_id)
+                if row is None:
+                    return False
+                row.data = data_bytes
+                return True
 
     async def get_all_msg(self, groupid: str, userid: str="%", tmrange: tuple[int, int]=(0, int(1e10))) -> dict:
         async with async_session_factory() as session:
@@ -233,24 +248,181 @@ async def get_msg_status(groupid) -> str:
     count = await db.get_msg_count(groupid)
     return f"本群已记录消息数：{count}"
 
-async def get_image(file: str, url: str) -> bytes:
+def _url_needs_rkey(url: str) -> bool:
+    """NT 1407/1406 直链缺 rkey（或 rkey 为空）时公网必 400，直接走 OneBot 原图回传。"""
+    if "multimedia.nt.qq.com.cn" not in url:
+        return False
+    tail = url.split("rkey=", 1)
+    return len(tail) < 2 or not tail[1].split("&", 1)[0]
+
+
+async def _get_image_via_onebot(bot: Bot, file: str) -> bytes:
+    """llbot 已把原图落到本机时，get_image 会回传 base64，供跨机 csbot 消费。"""
+    result = await bot.call_api("get_image", file=file)
+    if not isinstance(result, dict):
+        raise ValueError("OneBot get_image returned no data")
+    encoded = result.get("base64")
+    if not encoded:
+        raise ValueError("OneBot get_image returned no base64")
+    if encoded.startswith("data:"):
+        encoded = encoded.split(",", 1)[-1]
+    limit = 32 * 1024**2
+    if len(encoded) > limit * 4 // 3 + 32:
+        raise ValueError("image exceeds download limit")
+    content = base64.b64decode(encoded, validate=True)
+    if not content:
+        raise ValueError("image has no accessible bytes")
+    return content
+
+
+async def get_image(file: str, url: str, bot: Bot | None = None) -> bytes:
     limit = 32 * 1024**2
     if file.startswith("base64://"):
         if len(file) > limit * 4 // 3 + 32:
             raise ValueError("image exceeds download limit")
         return base64.b64decode(file[9:], validate=True)
     target = url or (file if file.startswith(("https://", "http://")) else "")
+    last_error: Exception | None = None
+    if target and not _url_needs_rkey(target):
+        try:
+            # Do not retain a second, unbounded copy in imgs/cache.
+            async with get_session().get(target) as res:
+                res.raise_for_status()
+                content = bytearray()
+                async for chunk in res.content.iter_chunked(65536):
+                    content.extend(chunk)
+                    if len(content) > limit:
+                        raise ValueError("image exceeds download limit")
+                return bytes(content)
+        except Exception as exc:  # noqa: BLE001 - fall through to llbot native path
+            last_error = exc
+            logger.warning(f"图片公网下载失败，尝试 llbot 原图回传: {type(exc).__name__}")
+    if bot is not None and file and not file.startswith(("http://", "https://")):
+        try:
+            return await _get_image_via_onebot(bot, file)
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            logger.warning(f"llbot get_image 回传失败: {type(exc).__name__}: {exc}")
     if not target:
-        raise ValueError("image has no accessible bytes or URL")
-    # Do not retain a second, unbounded copy in imgs/cache.
-    async with get_session().get(target) as res:
-        res.raise_for_status()
-        content = bytearray()
-        async for chunk in res.content.iter_chunked(65536):
-            content.extend(chunk)
-            if len(content) > limit:
-                raise ValueError("image exceeds download limit")
-        return bytes(content)
+        raise ValueError("image has no accessible bytes or URL") from last_error
+    if last_error is not None:
+        raise ValueError(f"image download failed: {last_error}") from last_error
+    raise ValueError("image has no accessible bytes or URL")
+
+
+def _image_payload(data) -> dict | None:
+    """把 OneBot 图片段 data 归一成 file/url/sub_type/summary。"""
+    if not isinstance(data, dict):
+        return None
+    file = data.get("file") or data.get("path") or ""
+    url = data.get("url") or ""
+    if not file and not url:
+        return None
+    sub_type = data.get("sub_type", data.get("subType", data.get("subtype", "")))
+    return {
+        "file": str(file),
+        "url": str(url),
+        "sub_type": sub_type if sub_type is not None else "",
+        "summary": str(data.get("summary") or ""),
+    }
+
+
+def _parse_cq_image(text: str) -> dict | None:
+    body = str(text or "").strip()
+    prefix = "[CQ:image,"
+    if not body.startswith(prefix) or not body.endswith("]"):
+        return None
+    data = {}
+    for part in body[len(prefix):-1].split(","):
+        key, sep, value = part.partition("=")
+        if sep:
+            data[key.strip()] = html.unescape(value)
+    return _image_payload(data)
+
+
+def _quoted_image_segments(quoted) -> list[dict]:
+    """兼容真实 OneBot 的 dict / MessageSegment / CQ 串三种返回形态。"""
+    if quoted is None:
+        return []
+    if isinstance(quoted, dict):
+        payload = quoted
+        if isinstance(payload.get("data"), dict):
+            payload = payload["data"]
+        if "message" in payload:
+            items = payload.get("message")
+        elif "messages" in payload:
+            items = payload.get("messages")
+        elif payload.get("type"):
+            items = [payload]
+        else:
+            return []
+        if isinstance(items, str) or isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, (list, tuple)):
+            return []
+        segments = list(items)
+    elif isinstance(quoted, str):
+        segments = [quoted]
+    else:
+        try:
+            segments = list(quoted)
+        except TypeError:
+            return []
+
+    images = []
+    for seg in segments:
+        if isinstance(seg, str):
+            image = _parse_cq_image(seg)
+        elif isinstance(seg, dict):
+            if str(seg.get("type", "")).lower() != "image":
+                continue
+            image = _image_payload(seg.get("data"))
+        else:
+            if getattr(seg, "type", None) != "image":
+                continue
+            image = _image_payload(getattr(seg, "data", None))
+        if image:
+            images.append(image)
+    return images
+
+
+async def repair_reply_image(bot: Bot, group_id: str, reply_mid: int,
+                             target_id: int | None = None) -> None:
+    """引用历史图时回查 llbot 原图，就地修复当年缺 rkey 导致的 error 归档。"""
+    try:
+        if target_id is None:
+            target_id = await db.get_id_by_mid(reply_mid, group_id)
+        if target_id <= 0:
+            return
+        data = await db.get_groupmsg_data(target_id)
+        if not data:
+            return
+        msglist = msgpack.loads(data)
+        bad = [i for i, seg in enumerate(msglist)
+               if seg and seg[0] == "imagev2" and str(seg[1]).startswith("error")]
+        if not bad:
+            return
+        quoted = await bot.get_msg(message_id=reply_mid)
+        images = _quoted_image_segments(quoted)
+        if not images:
+            logger.warning(f"引用消息未解析到图片 mid={reply_mid} shape={type(quoted).__name__}")
+            return
+        changed = False
+        for slot, image in zip(bad, images):
+            try:
+                content = await get_image(image["file"], image["url"], bot=bot)
+                filehash = await asyncio.to_thread(media_cache().put, content)
+                await db.touch_img_cache(filehash)
+                msglist[slot] = ["imagev2", filehash, image["sub_type"], image["summary"]]
+                changed = True
+            except Exception as exc:  # noqa: BLE001 - keep the rest of the record intact
+                logger.warning(f"回填引用图片失败 record={target_id}: {type(exc).__name__}: {exc}")
+        if changed:
+            await db.update_groupmsg_data(target_id, msgpack.dumps(msglist))
+            await chat_history_db.index_group_message(target_id, rebuild_tail=False)
+            logger.info(f"已回填引用消息图片 record={target_id} count={len(bad)}")
+    except Exception as exc:  # noqa: BLE001 - never block the inbound message
+        logger.warning(f"修复引用图片归档失败 mid={reply_mid}: {type(exc).__name__}: {exc}")
 
 def _lookup_timeout() -> float:
     """OneBot member lookup timeout; a cross-ocean RTT needs headroom over 2s."""
@@ -313,7 +485,11 @@ async def insert_message(bot: Bot, mid: int, sid: str, timestamp: int, message: 
             msglist.append(["text", seg.data["text"]])
         elif seg.type == "reply":
             reply_mid = int(seg.data["id"])
-            msglist.append(["reply", await db.get_id_by_mid(reply_mid, sid.split("_")[1]), reply_mid])
+            reply_group_id = sid.split("_")[1]
+            reply_record_id = await db.get_id_by_mid(reply_mid, reply_group_id)
+            msglist.append(["reply", reply_record_id, reply_mid])
+            if not strict_index and reply_record_id > 0:
+                await repair_reply_image(bot, reply_group_id, reply_mid, target_id=reply_record_id)
         elif seg.type == "at":
             uid=str(seg.data["qq"])
             name=(at_display_name(seg.data.get("_csbot_at_name")) if strict_index
@@ -327,7 +503,7 @@ async def insert_message(bot: Bot, mid: int, sid: str, timestamp: int, message: 
         elif seg.type == "image":
             # print(seg.data)
             try:
-                content = await get_image(str(seg.data.get("file", "")), str(seg.data.get("url", "")))
+                content = await get_image(str(seg.data.get("file", "")), str(seg.data.get("url", "")), bot=bot)
                 filehash = await asyncio.to_thread(media_cache().put, content)
                 await db.touch_img_cache(filehash)
             except Exception as e:
