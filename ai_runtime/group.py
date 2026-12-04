@@ -4,9 +4,13 @@ Live OneBot calls have fixed names/arguments; no generic platform RPC, URLs,
 configuration keys or group parameters are accepted from scripts.
 """
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import math
+import os
 import re
+import time
 
 import aiohttp
 from PIL import Image
@@ -32,6 +36,132 @@ def qq_id(value):
     if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,20}', value):
         raise ValueError('uid must be a QQ string')
     return value
+
+
+# P1-3：AI 成员名单的进程级快照。原先每次 AI 会话都用 no_cache=True 全量强刷一次
+# get_group_member_list，等于周期性触发整群成员拉取；改为 30 分钟 TTL + no_cache=False
+# （走 QQ 原生本地缓存），并发请求合并成一次上游调用，失败回退上一份快照。
+MEMBER_CACHE_TTL_ENV = 'CS_AI_MEMBER_CACHE_TTL'
+DEFAULT_MEMBER_CACHE_TTL = 1800.0
+MAX_MEMBER_CACHE_GROUPS = 8
+MAX_SENDER_HINTS = 512
+
+_MEMBER_SNAPSHOTS: OrderedDict[tuple[str, str], tuple[float, list[dict], str]] = OrderedDict()
+_MEMBER_INFLIGHT: dict[tuple[str, str], asyncio.Task] = {}
+_SENDER_HINTS: OrderedDict[tuple[str, str], tuple[float, dict[str, str]]] = OrderedDict()
+
+
+def member_cache_ttl() -> float:
+    """Seconds an AI member snapshot may be reused; 0 disables the cache."""
+    raw = os.getenv(MEMBER_CACHE_TTL_ENV, '').strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MEMBER_CACHE_TTL
+    if not math.isfinite(value):
+        return DEFAULT_MEMBER_CACHE_TTL
+    return min(21600.0, max(0.0, value))
+
+
+def clear_member_cache() -> None:
+    """Drop the process-wide member snapshot and sender hints (tests/operators)."""
+    _MEMBER_SNAPSHOTS.clear()
+    _SENDER_HINTS.clear()
+
+
+def remember_sender_hint(group_id, user_id, nickname="", card="") -> None:
+    """Record one inbound ``event.sender`` display name for the cached member list.
+
+    Only display names are stored: membership and roles always come from the
+    OneBot snapshot, so a stale sender name can never grant access.
+    """
+    gid, uid = str(group_id or '').strip(), str(user_id or '').strip()
+    if not gid or not uid:
+        return
+    nickname, card = str(nickname or '')[:200], str(card or '')[:200]
+    if not nickname and not card:
+        return
+    ttl = member_cache_ttl()
+    if ttl <= 0:
+        return
+    key = (gid, uid)
+    _SENDER_HINTS[key] = (time.monotonic() + ttl, {'nickname': nickname, 'card': card})
+    _SENDER_HINTS.move_to_end(key)
+    while len(_SENDER_HINTS) > MAX_SENDER_HINTS:
+        _SENDER_HINTS.popitem(last=False)
+
+
+def _apply_sender_hints(gid: str, rows: list[dict]) -> list[dict]:
+    now = time.monotonic()
+    for row in rows:
+        hint = _SENDER_HINTS.get((gid, row['uid']))
+        if hint is None or now >= hint[0]:
+            continue
+        if hint[1]['nickname']:
+            row['nickname'] = hint[1]['nickname']
+        if hint[1]['card']:
+            row['card'] = hint[1]['card']
+    return rows
+
+
+async def fetch_member_rows(bot, gid: str) -> list[dict]:
+    """One ``get_group_member_list`` call (native local cache) normalised to AI rows."""
+    async with asyncio.timeout(8):
+        raw = await bot.get_group_member_list(group_id=int(gid), no_cache=False)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError('invalid member list')
+    rows = []
+    for item in raw:
+        if str(item.get('group_id', gid)) != str(gid):
+            raise ValueError('unexpected group')
+        uid = qq_id(str(item['user_id']))
+        rows.append({'uid': uid, 'nickname': str(item.get('nickname') or '')[:200],
+                     'card': str(item.get('card') or '')[:200],
+                     'avatar_url': f'https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640'})
+    return rows
+
+
+async def member_rows_cached(bot, self_id, gid: str) -> tuple[list[dict], str, bool]:
+    """Process-wide member snapshot: TTL reuse, in-flight coalescing, stale fallback.
+
+    Returns ``(rows, checked_at, stale)``.  A failed refresh falls back to the
+    previous snapshot (marked stale) so AI answers keep working; with no previous
+    snapshot the error propagates and the caller reports it.
+    """
+    ttl = member_cache_ttl()
+    key = (str(self_id or ''), str(gid))
+    now = time.monotonic()
+    if ttl > 0:
+        cached = _MEMBER_SNAPSHOTS.get(key)
+        if cached is not None and now < cached[0]:
+            _MEMBER_SNAPSHOTS.move_to_end(key)
+            return [dict(row) for row in cached[1]], cached[2], False
+    task = _MEMBER_INFLIGHT.get(key)
+    if task is None:
+        task = asyncio.ensure_future(fetch_member_rows(bot, gid))
+        _MEMBER_INFLIGHT[key] = task
+
+        def settle(done: asyncio.Task, key=key) -> None:
+            if _MEMBER_INFLIGHT.get(key) is done:
+                _MEMBER_INFLIGHT.pop(key, None)
+            if not done.cancelled():
+                done.exception()  # consume it; otherwise asyncio logs "never retrieved"
+
+        task.add_done_callback(settle)
+    try:
+        rows = await asyncio.shield(task)
+    except Exception:
+        stale = _MEMBER_SNAPSHOTS.get(key)
+        if stale is None:
+            raise
+        return [dict(row) for row in stale[1]], stale[2], True
+    checked = checked_at()
+    if ttl > 0:
+        _MEMBER_SNAPSHOTS[key] = (now + ttl, [dict(row) for row in rows], checked)
+        _MEMBER_SNAPSHOTS.move_to_end(key)
+        while len(_MEMBER_SNAPSHOTS) > MAX_MEMBER_CACHE_GROUPS:
+            _MEMBER_SNAPSHOTS.popitem(last=False)
+    return [dict(row) for row in rows], checked, False
 
 
 def live_bot():
@@ -78,6 +208,7 @@ class GroupKnowledge:
         self.pin_image = pin_image
         self._members = None
         self._members_checked = None
+        self._members_stale = False
         self._avatars = {}
         self._media = None
 
@@ -95,31 +226,29 @@ class GroupKnowledge:
         return self._media
 
     async def members(self):
-        # One name/membership snapshot per invocation. Platform roles are
-        # deliberately discarded, including when no_cache=True was requested.
+        # P1-3：进程级 30 分钟成员快照；默认 no_cache=False 走 QQ 本地缓存，不再每次
+        # AI 会话 no_cache=True 全量强刷。刷新失败回退上一份快照，进站 event.sender 的
+        # 显示名优先覆盖快照里的旧名片/昵称；平台角色一律丢弃。
         if self._members is None:
             try:
-                async with asyncio.timeout(8):
-                    raw = await self.bot_provider().get_group_member_list(group_id=int(self.gid), no_cache=True)
-                if not isinstance(raw, list) or not raw:
-                    raise ValueError('invalid member list')
-                rows = []
-                for item in raw:
-                    if str(item.get('group_id', self.gid)) != self.gid:
-                        raise ValueError('unexpected group')
-                    uid = qq_id(str(item['user_id']))
-                    rows.append({'uid': uid, 'nickname': str(item.get('nickname') or '')[:200],
-                                 'card': str(item.get('card') or '')[:200],
-                                 'avatar_url': f'https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640'})
-                self._members = sorted(rows, key=lambda row: int(row['uid']))
-                self._members_checked = checked_at()
+                bot = self.bot_provider()
+                rows, checked, stale = await member_rows_cached(
+                    bot, getattr(bot, 'self_id', ''), self.gid)
             except Exception:
                 raise ValueError('QQ member lookup failed; current membership and names are unknown') from None
+            self._members = sorted(_apply_sender_hints(self.gid, rows),
+                                   key=lambda row: int(row['uid']))
+            self._members_checked = checked
+            self._members_stale = bool(stale)
         return self._members
 
     def member_provenance(self):
-        return {'source': 'OneBot get_group_member_list (names/membership only)',
-                'fetched_at': self._members_checked}
+        provenance = {'source': 'OneBot get_group_member_list (names/membership only)',
+                      'fetched_at': self._members_checked}
+        if self._members_stale:
+            provenance['stale'] = True
+            provenance['note'] = 'QQ 成员刷新失败，返回上一次快照'
+        return provenance
 
     async def election_admin(self):
         state = await self.broker.call('election_state')

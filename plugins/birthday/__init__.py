@@ -608,13 +608,23 @@ async def _run_startup_birthday_sync(bot) -> None:
         await migrate_legacy_birthday_overrides()
     except Exception as exc:
         logger.warning(f"旧生日覆盖迁移失败: {type(exc).__name__}")
+    # P1-2：WS 重连会反复触发启动同步，原实现在每次重连都强制 no_cache=True 全量刷新，
+    # 部署/网络抖动会放大成连续的全量成员拉取。1 小时内已同步过的群改为走 QQ 本地缓存的
+    # 增量同步（no_cache=False）；手动 "/同步生日 全量" 仍单独强刷，不受此限流影响。
+    min_interval = 3600.0
+    last_syncs = STARTUP_SYNC.setdefault("groups", {})
     async with BIRTHDAY_LOCK:
         for group_id in config.cs_group_list:
             gid = str(group_id)
+            key = f"{bot.self_id}:{gid}"
+            last = last_syncs.get(key)
+            no_cache = last is None or (time.monotonic() - last) >= min_interval
             try:
-                await refresh_group_index(bot, gid, no_cache=True)
+                await refresh_group_index(bot, gid, no_cache=no_cache)
             except Exception as exc:
                 logger.warning(f"群 {gid} 生日启动同步失败: {type(exc).__name__}")
+                continue
+            last_syncs[key] = time.monotonic()
 
 
 birthday_query = on_command("生日", aliases={"查看生日"}, priority=10, block=True)

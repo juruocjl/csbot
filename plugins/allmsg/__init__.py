@@ -570,6 +570,21 @@ class MyDecorator:
 
 myallmsg = MyDecorator()
 
+def seed_member_hint(message: GroupMessageEvent) -> None:
+    """P1-3：把进站 event.sender 的显示名交给 ai_runtime 成员快照（只补名字，不补权限）。"""
+    try:
+        from ai_runtime.group import remember_sender_hint
+        sender = getattr(message, "sender", None)
+        remember_sender_hint(
+            getattr(message, "group_id", ""),
+            getattr(message, "user_id", ""),
+            getattr(sender, "nickname", "") or "",
+            getattr(sender, "card", "") or "",
+        )
+    except Exception:
+        logger.debug("进站 event.sender 名字快照登记失败，已忽略")
+
+
 @allmsg.handle()
 async def allmsg_function(bot: Bot, message: GroupMessageEvent) -> None:
     assert(message.get_session_id().startswith("group"))
@@ -582,6 +597,7 @@ async def allmsg_function(bot: Bot, message: GroupMessageEvent) -> None:
         return
     if not is_bot:
         await db.touch_group_member(str(message.group_id), message.get_user_id())
+        seed_member_hint(message)
     mhs = await insert_message(
         bot,
         message.message_id,
@@ -605,8 +621,10 @@ async def reconcile_image_cache():
 
 require("nonebot_plugin_apscheduler")
 from .member_info_cache import install as install_member_info_cache
+from .group_info_cache import install as install_group_info_cache
 from .outgoing import install as install_outgoing_archive
 install_member_info_cache()
+install_group_info_cache()
 install_outgoing_archive()
 
 @talk_trend.handle()

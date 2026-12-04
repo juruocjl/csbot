@@ -687,6 +687,33 @@ class BirthdayScheduleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(bot.stranger_uids()), [1001, 1002])
         self.assertEqual(bot.member_list_calls(), 2)  # one member list per startup sync
 
+    async def test_startup_sync_throttles_forced_refresh(self) -> None:
+        def flags() -> list[bool]:
+            return [call[2] for call in bot.calls if call[0] == 'member_list']
+
+        bot = MockBot([MEMBER_1001, MEMBER_1002], PROFILES)
+        await self.ns['startup_birthday_sync'](bot)
+        await self.ns['STARTUP_SYNC']['task']
+        self.assertEqual(flags(), [True])  # 首次连接仍强制刷新一次
+        await self.ns['_run_startup_birthday_sync'](bot)
+        self.assertEqual(flags(), [True, False])  # 1 小时内重连改走本地缓存
+
+        # 手动 /同步生日 全量 不受限流影响，仍强制 no_cache=True。
+        self.ns['_superuser'].allowed.add('2002')
+        await self.ns['sync_birthdays'](bot, GID, full=True)
+        self.assertIs(flags()[-1], True)
+
+        # 超过 1 小时后再次重连，恢复强制刷新。
+        later = time.monotonic() + 3601
+        plugin_time, self.ns['time'] = self.ns['time'], SimpleNamespace(
+            monotonic=lambda: later, time=time.time)
+        try:
+            await self.ns['_run_startup_birthday_sync'](bot)
+        finally:
+            self.ns['time'] = plugin_time
+        self.assertIs(flags()[-1], True)
+        self.assertEqual(len(flags()), 4)
+
     async def test_describe_birthday_reads_db_and_queries_missing_once(self) -> None:
         bot = MockBot([MEMBER_1001], PROFILES)
         store = self.ns['_store']

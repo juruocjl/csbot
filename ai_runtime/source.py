@@ -15,6 +15,7 @@ FILES = {
     'plugins/fudu/__init__.py': '复读、点数、惩罚、管理员选拔/转让/群名片',
     'plugins/fudu/config.py': '复读功能配置字段与默认值（不含生产配置值）',
     'plugins/allmsg/__init__.py': '消息记录、活跃成员、图片摄取与事件入口',
+    'plugins/allmsg/group_info_cache.py': '群资料 TTL 缓存：get_group_info 去重（600s、LRU、并发合并）',
     'plugins/cs_db_val/__init__.py': '战绩指标、天梯/官匹/内战筛选、统计时间区间',
     'plugins/models/__init__.py': '业务数据模型定义；仅结构，不含数据库行或额外SQL授权',
     'plugins/utils/__init__.py': '业务日起点、昵称查询、存储辅助实现（不含配置实例值）',
