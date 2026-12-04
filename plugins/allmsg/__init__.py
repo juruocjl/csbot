@@ -604,7 +604,9 @@ async def reconcile_image_cache():
 
 
 require("nonebot_plugin_apscheduler")
+from .member_info_cache import install as install_member_info_cache
 from .outgoing import install as install_outgoing_archive
+install_member_info_cache()
 install_outgoing_archive()
 
 @talk_trend.handle()

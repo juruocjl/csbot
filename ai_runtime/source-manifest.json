@@ -3,7 +3,7 @@
   "files": {
     "plugins/fudu/__init__.py": "cb2fa0831e986808dfcdf4d33bb50fb3c7bde63259e02c5e4f15745d39fadd69",
     "plugins/fudu/config.py": "8f8849f0fe979ff3ee52f1580d5bb198deabc052942354d67a3fb73c4b4a9289",
-    "plugins/allmsg/__init__.py": "85c8e30725008022a40dd99a17ca5637b07b1640051d527435e419572d4a6398",
+    "plugins/allmsg/__init__.py": "2afbddfc525bbd2506213f24ee279b5b888fe61d22fa8a64d764002e3d29a07f",
     "plugins/cs_db_val/__init__.py": "c08c2318ced2894d1a7caecb3ae3aa5cd2d52e887749a7c5e2a17609d6ea6b5b",
     "plugins/models/__init__.py": "620f1571af14e98471a7a6cb8fe2e79b0be7fab9b39531227d24ba089fbd0417",
     "plugins/utils/__init__.py": "6c4f51343b5f1035906df8f910ffcb7cd317160bca4bf6c76d15a6335c694da0",
