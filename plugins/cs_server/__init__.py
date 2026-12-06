@@ -35,6 +35,8 @@ from ..major_hw.playoff_homework import (
     PLAYOFF_CATEGORY_SLOTS,
     PLAYOFF_STATUS_LABELS,
     playoff_category_status,
+    resolve_playoff_games,
+    resolve_playoff_start_match_count,
 )
 
 require("nonebot_plugin_apscheduler")
@@ -2607,6 +2609,8 @@ class MajorHomeworkRankItem(BaseModel):
 class MajorHomeworkRankResponse(BaseModel):
     stage: str = Field(..., description="Major stage")
     stageType: str = Field("swiss", description="swiss or playoffs")
+    finishedMatchCount: int | None = Field(None, description="Finished playoff matches (third-place decider excluded)")
+    totalMatchCount: int | None = Field(None, description="Total playoff matches counted for homework")
     categories: list[str] = Field(..., description="Pick categories")
     teams: list[str] = Field(..., description="Teams in this stage")
     resultPicks: dict[str, list[MajorHomeworkPick]] = Field(..., description="Current deterministic results")
@@ -2883,52 +2887,46 @@ def _major_stage_data() -> dict:
         return {}
 
 def _playoff_start_match_count() -> int:
-    data = _major_stage_data()
-    try:
-        return int(data.get("playoff_start_match_count", 33))
-    except Exception:
-        return 33
-
-def _playoff_games(games: list) -> list:
-    chronological_games = list(reversed(games))
-    start = _playoff_start_match_count()
-    return chronological_games[start:start + 7]
-
-def _playoff_match_detail(game) -> tuple[str, str] | None:
-    if not isinstance(game, (list, tuple)) or len(game) < 2:
-        return None
-    if not isinstance(game[0], str) or not isinstance(game[1], str):
-        return None
-    return get_major_team_name(game[0]), get_major_team_name(game[1])
+    return resolve_playoff_start_match_count(_major_stage_data())
 
 def _playoff_state(games: list) -> dict[str, object]:
-    playoff_games = _playoff_games(games)
-    rounds = {
-        "4强": playoff_games[:4],
-        "2强": playoff_games[4:6],
-        "冠军": playoff_games[6:7],
+    """网页端淘汰赛状态：与 ``major_hw.calc_val`` 共用同一套晋级图谱解析。
+
+    季军赛（半决赛败者之战）不会被算进任何一轮，也不会占用「冠军」位；
+    场次进度按实际生效的 7 场统计，绝不会出现 8/7。
+    """
+
+    stage_data = _major_stage_data()
+    playoff = resolve_playoff_games(
+        games,
+        matchups=stage_data.get("matchups") or [],
+        start_match_count=_playoff_start_match_count(),
+        resolve=get_major_team_name,
+    )
+    winners = {
+        "4强": playoff.quad_winners,
+        "2强": playoff.semi_winners,
+        "冠军": playoff.final_winners,
     }
-    winners: dict[str, list[str]] = {category: [] for category in MAJOR_PLAYOFF_CATEGORIES}
-    losers: dict[str, list[str]] = {category: [] for category in MAJOR_PLAYOFF_CATEGORIES}
+    losers = {
+        "4强": playoff.quad_losers,
+        "2强": playoff.semi_losers,
+        "冠军": playoff.final_losers,
+    }
     records: dict[str, list[int]] = {team: [0, 0] for team in major_teams}
+    for winner, loser in playoff.effective_matches:
+        records.setdefault(winner, [0, 0])[0] += 1
+        records.setdefault(loser, [0, 0])[1] += 1
 
-    for category, round_games in rounds.items():
-        for game in round_games:
-            detail = _playoff_match_detail(game)
-            if detail is None:
-                continue
-            winner, loser = detail
-            winners[category].append(winner)
-            losers[category].append(loser)
-            records.setdefault(winner, [0, 0])[0] += 1
-            records.setdefault(loser, [0, 0])[1] += 1
-
-    eliminated = set(losers["4强"]) | set(losers["2强"]) | set(losers["冠军"])
     return {
         "winners": winners,
         "losers": losers,
-        "eliminated": eliminated,
+        "eliminated": playoff.eliminated,
         "records": {team: (record[0], record[1]) for team, record in records.items()},
+        "playoff": playoff,
+        "finished_match_count": playoff.finished_match_count,
+        "total_match_count": playoff.total_match_count,
+        "ignored_matches": playoff.ignored_matches,
     }
 
 def _playoff_record_status(team: str, state: dict[str, object]) -> str:
@@ -3188,6 +3186,8 @@ async def get_major_homework_rank(_ = Depends(get_current_user)):
         return MajorHomeworkRankResponse(
             stage=major_stage_name,
             stageType="playoffs",
+            finishedMatchCount=state["finished_match_count"],
+            totalMatchCount=state["total_match_count"],
             categories=MAJOR_PLAYOFF_CATEGORIES,
             teams=major_teams,
             resultPicks=_playoff_result_picks(state),

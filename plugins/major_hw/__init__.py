@@ -38,7 +38,12 @@ from .verify import (
     is_stable_pass,
     parse_simulation_results,
 )
-from .playoff_homework import validate_playoff_bracket
+from .playoff_homework import (
+    DEFAULT_PLAYOFF_START_MATCH_COUNT,
+    resolve_playoff_games,
+    resolve_playoff_start_match_count,
+    validate_playoff_bracket,
+)
 from . import chart as hw_chart
 from .virtual_users import (
     get_registry,
@@ -172,11 +177,14 @@ teamfile = Path(".") / "assets" / f"{major_stage_name}.json"
 major_teams = []
 alias2full = {}
 playoff_matchups: list[list[str]] = []
+# 淘汰赛起始场次（瑞士轮场数）统一读阶段资产，默认 33，不再硬编码。
+playoff_start_match_count = DEFAULT_PLAYOFF_START_MATCH_COUNT
 try:
     with open(teamfile, "r", encoding="utf-8") as f:
         data = json.load(f)
         major_teams = list(data['teams'].keys())
         playoff_matchups = data.get("matchups", [])
+        playoff_start_match_count = resolve_playoff_start_match_count(data)
         for team_name, team_data in data['teams'].items():
             alias2full[team_name] = team_name
             for alias in team_data['alias']:
@@ -372,13 +380,19 @@ async def hwhelp_funtion(bot: Bot, message: MessageEvent):
 async def calc_val(uid: str) -> tuple[float, float] | None:
     if config.major_stage == "playoffs":
         result: list[tuple[str, str, str, str]] = json.loads(await local_storage.get(f"hltvresult{config.major_event_id}", default="[]"))
-        result.reverse()
-        playoff_start = 33
+        # 统一按晋级图谱解析淘汰赛：季军赛（半决赛败者之战）自动跳过，
+        # 无论它排在总决赛之前、之后，还是本届没有季军赛。
+        playoff = resolve_playoff_games(
+            result,
+            matchups=playoff_matchups,
+            start_match_count=playoff_start_match_count,
+            resolve=get_name,
+        )
         if res := await db.get_uid_hw(uid, major_stage_name + "-quad"):
             teams = json.loads(res.teams)
-            win_teams = [get_name(team1) for team1, _, _, _ in result[playoff_start:playoff_start + 4]]
-            loss_teams = [get_name(team2) for _, team2, _, _ in result[playoff_start:playoff_start + 4]]
-            if len(result) >= 37:
+            win_teams = playoff.quad_winners
+            loss_teams = playoff.quad_losers
+            if playoff.quad_done:
                 correct = float(sum(1 for team in teams if team in win_teams))
             else:
                 correct = float('nan')
@@ -390,9 +404,9 @@ async def calc_val(uid: str) -> tuple[float, float] | None:
             await db.set_uid_val(uid, major_stage_name + "-quad", prob_ge2, correct)
         if res := await db.get_uid_hw(uid, major_stage_name + "-semi"):
             teams = json.loads(res.teams)
-            win_teams = [get_name(team1) for team1, _, _, _ in result[playoff_start + 4:playoff_start + 6]]
-            loss_teams = [get_name(team2) for _, team2, _, _ in result[playoff_start:playoff_start + 6]]
-            if len(result) >= 39:
+            win_teams = playoff.semi_winners
+            loss_teams = [*playoff.quad_losers, *playoff.semi_losers]
+            if playoff.semi_done:
                 correct = sum(1 for team in teams if team in win_teams)
             else:
                 correct = float('nan')
@@ -404,9 +418,9 @@ async def calc_val(uid: str) -> tuple[float, float] | None:
             await db.set_uid_val(uid, major_stage_name + "-semi", prob_ge1, correct)
         if res := await db.get_uid_hw(uid, major_stage_name + "-final"):
             teams = json.loads(res.teams)
-            win_teams = [get_name(team1) for team1, _, _, _ in result[playoff_start + 6:playoff_start + 7]]
-            loss_teams = [get_name(team2) for _, team2, _, _ in result[playoff_start:playoff_start + 7]]
-            if len(result) >= 40:
+            win_teams = playoff.final_winners
+            loss_teams = playoff.eliminated
+            if playoff.final_done:
                 correct = sum(1 for team in teams if team in win_teams)
             else:
                 correct = float('nan')
