@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 import ipaddress
 import json
+import logging
 import msgpack
 import os
 from pathlib import Path
@@ -38,7 +39,10 @@ MAX_FORWARD_PAYLOAD_BYTES = 180 * 1024
 MAX_NODE_TEXT = 2000
 REDIRECT_LIMIT = 3
 DOWNLOAD_TIMEOUT_SECONDS = 20
+GET_IMAGE_TIMEOUT_SECONDS = 15
 FILE_COUNT = 100
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_DOMAIN_SUFFIXES = (
     "qq.com", "qq.com.cn", "qpic.cn", "qlogo.cn", "gtimg.cn", "myqcloud.com", "tencent-cloud.net",
@@ -636,22 +640,63 @@ class GroupMedia:
         return info
 
     async def _load_forward_image(self, media: dict) -> dict:
+        """按需取单张转发图片：内联 base64 -> 公网 URL -> get_image 兜底。
+
+        任何一条路径失败都只影响这一张图，由调用方写入 image_error；
+        绝不因为某张图失败而拖死整条合并转发的文字与其他图片。
+        """
         url = str(media.get("url") or "")
         encoded = str(media.get("base64") or "")
-        if encoded and _forward_url_lacks_rkey(url):
-            # 缺 rkey 的公网下载必然 400；llbot 原生取到的 base64 直接命中，省一次必败请求。
-            return await asyncio.to_thread(self._store_forward_image_base64, encoded)
-        if not url:
-            if encoded:
+        last_error: Exception | None = None
+        if encoded:
+            try:
                 return await asyncio.to_thread(self._store_forward_image_base64, encoded)
-            raise ValueError("转发图片没有可用下载地址")
-        try:
-            content, _ = await download_bounded_url(url, max_bytes=MAX_FORWARD_IMAGE_BYTES)
-        except Exception:
-            if not encoded:
-                raise
+            except Exception as exc:
+                last_error = exc
+                logger.warning("转发图片内联 base64 不可用: %s", exc)
+        if url and not _forward_url_lacks_rkey(url):
+            try:
+                content, _ = await download_bounded_url(url, max_bytes=MAX_FORWARD_IMAGE_BYTES)
+                return await asyncio.to_thread(self._store_private_image, content)
+            except Exception as exc:
+                last_error = exc
+                # 不打印签名 URL，避免把短期凭据写进日志。
+                logger.warning("转发图片公网下载失败: %s", type(exc).__name__)
+        file_ref = str(media.get("file") or media.get("file_id") or "")
+        if file_ref:
+            try:
+                return await self._load_forward_image_via_get_image(file_ref)
+            except Exception as exc:
+                last_error = exc
+                logger.warning("转发图片 get_image 兜底失败: %s", type(exc).__name__)
+        if last_error is not None:
+            raise ValueError(f"转发图片不可用: {last_error}") from last_error
+        raise ValueError("转发图片没有可用下载地址")
+
+    async def _load_forward_image_via_get_image(self, file_ref: str) -> dict:
+        """节点无 URL 或公网下载失败时，让 llbot 按需取单图。
+
+        llbot 与本后端不在同一台机器：返回的 ``file`` 可能是 Windows 本地路径，
+        绝不能当成本机路径读取，只接受公网 ``url`` 或内联 ``base64``。
+        """
+        bot = await self._bot()
+        async with asyncio.timeout(GET_IMAGE_TIMEOUT_SECONDS):
+            result = await bot.call_api("get_image", file=file_ref)
+        if not isinstance(result, dict):
+            raise ValueError("OneBot get_image 未返回图片数据")
+        encoded = result.get("base64")
+        url = self._url_from(result)
+        if url:
+            try:
+                content, _ = await download_bounded_url(url, max_bytes=MAX_FORWARD_IMAGE_BYTES)
+                return await asyncio.to_thread(self._store_private_image, content)
+            except Exception:
+                if not (isinstance(encoded, str) and encoded.strip()):
+                    raise
+                logger.warning("get_image 返回的 url 下载失败，改用 base64")
+        if isinstance(encoded, str) and encoded.strip():
             return await asyncio.to_thread(self._store_forward_image_base64, encoded)
-        return await asyncio.to_thread(self._store_private_image, content)
+        raise ValueError("OneBot get_image 未返回可用的 url 或 base64")
 
     def _store_forward_image_base64(self, encoded: str) -> dict:
         """解码 llbot 内联的 base64；大小、格式、落盘全部复用现有安全校验链。"""
@@ -692,18 +737,28 @@ class GroupMedia:
         digest = self.host.cache.put(normalized.getvalue(), private=True)
         return self._pin(self.host.cache.info(digest))
 
+    async def read_forward_image(self, forward_ref) -> dict:
+        """按 forward_ref 只取一张转发图片，失败只影响该张图。"""
+        value = _bounded_string(forward_ref, 64, "forward_ref")
+        media = self._forward_media.get(value)
+        if media is None:
+            raise ValueError("forward_ref is unknown or expired; call read_forward first")
+        if media.get("kind") != "image":
+            raise ValueError("forward_ref is not an image")
+        info = await self._load_forward_image(media)
+        return dict(info) | {
+            "file_name": str(media.get("summary") or "转发图片")[:255],
+            "source": "OneBot merge-forward image",
+            "fetched_at": checked_at(),
+        }
+
     async def _download_forward_media(self, forward_ref) -> dict:
         value = _bounded_string(forward_ref, 64, "forward_ref")
         media = self._forward_media.get(value)
         if media is None:
             raise ValueError("forward_ref is unknown or expired; call read_forward first")
         if media.get("kind") == "image":
-            info = await self._load_forward_image(media)
-            return dict(info) | {
-                "file_name": str(media.get("summary") or "转发图片")[:255],
-                "source": "OneBot merge-forward image",
-                "fetched_at": checked_at(),
-            }
+            return await self.read_forward_image(value)
         meta = {
             "file_id": str(media.get("file_id") or ""),
             "file_name": str(media.get("file_name") or ""),
@@ -741,13 +796,17 @@ class GroupMedia:
         if not found:
             raise ValueError("record_id is not a forward message")
         roots = None
-        candidates = ([forward_id] if forward_id else []) + [str(record["raw_mid"])]
+        candidates: list[str] = []
+        for candidate in ([forward_id] if forward_id else []) + [str(record["raw_mid"])]:
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
         for candidate in candidates:
             raw = await self._fetch_forward(candidate)
             if raw is not None:
                 roots = _forward_nodes(raw)
                 break
         if roots is None:
+            logger.warning("合并转发读取失败，已尝试 message_id=%s", candidates)
             raise ValueError("无法打开该合并转发记录，可能已过期或 QQ 缓存不可用")
         state = {
             "nodes": 0, "omitted": 0, "truncated": False, "bytes": 0,
@@ -772,9 +831,17 @@ class GroupMedia:
         bot = await self._bot()
         try:
             async with asyncio.timeout(15):
-                # 让 llbot 顺带把转发图片经原生通道取成本地 base64（旧版 llbot 会忽略该参数）。
-                return await bot.call_api("get_forward_msg", message_id=value, image_base64=True)
-        except Exception:
+                # 只走几 KB 的节点 JSON；图片由本机按需走公网 URL / get_image，
+                # 绝不让 llbot 把全部图片 base64 经跨洋链路回传。
+                return await bot.call_api(
+                    "get_forward_msg", message_id=value, image_base64=False)
+        except asyncio.TimeoutError:
+            logger.warning("get_forward_msg 超时: message_id=%s", value)
+            return None
+        except Exception as exc:
+            logger.warning(
+                "get_forward_msg 失败: message_id=%s error=%s: %s",
+                value, type(exc).__name__, str(exc)[:160])
             return None
 
     async def _expand_nodes(self, raw_nodes: list, depth: int, state: dict) -> list[dict]:
@@ -891,7 +958,9 @@ class GroupMedia:
             encoded = ""
         self._forward_media[ref] = {
             "kind": "image", "url": url, "base64": encoded,
-            "file": str(data.get("file") or "")[:512], "summary": summary,
+            "file": str(data.get("file") or data.get("path") or "")[:512],
+            "file_id": str(data.get("file_id") or data.get("id") or "")[:512],
+            "summary": summary,
         }
         return {"forward_ref": ref, "summary": summary or "图片"}
 
