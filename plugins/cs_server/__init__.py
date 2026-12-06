@@ -1232,6 +1232,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 出站大图临时外链：GET/HEAD /api/outbound-media/{filename}（随机 token + 短 TTL）。
+from ..allmsg.outbound_media import register_routes as _register_outbound_media
+
+_register_outbound_media(app)
+
 PIC_IMAGE_EXTENSIONS = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 PIC_THUMBNAIL_CACHE_VERSION = "1"
 

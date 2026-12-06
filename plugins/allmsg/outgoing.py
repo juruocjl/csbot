@@ -24,6 +24,15 @@ from ai_runtime.image_archive import MARKER, validate_metadata
 current_run = contextvars.ContextVar("csbot_outgoing_run", default=None)
 _installed = False
 _drain_lock = asyncio.Lock()
+#: 这些 API 的 message/messages 里可能内联 base64 大图，出站前统一改写为临时外链。
+_MEDIA_SEND_APIS = {
+    "send_msg",
+    "send_group_msg",
+    "send_private_msg",
+    "send_group_forward_msg",
+    "send_private_forward_msg",
+    "send_forward_msg",
+}
 
 
 def freeze_message(value) -> list:
@@ -140,6 +149,26 @@ async def _drain(bot: Bot):
             logger.exception("outgoing archive indexing failed; retained for retry")
 
 
+async def rewrite_media_payload(api: str, data: dict) -> dict:
+    """只改写发往 OneBot 的 wire 数据里的大图，归档 payload 保持原样。
+
+    必须在 ``store.stage`` 之后调用：durable outbox 保存的是原始像素，历史与
+    索引不会拿到会过期的临时外链。图片解码/暂存都放在线程里做，异常由
+    ``outbound_media`` 内部 fail-open 回退原 payload，这里不抛错。
+    """
+    if api not in _MEDIA_SEND_APIS:
+        return data
+    field = "messages" if "messages" in data else "message" if "message" in data else None
+    if field is None or not isinstance(data.get(field), (list, tuple)):
+        return data
+    from .outbound_media import rewrite_outbound_message
+
+    rewritten = await asyncio.to_thread(rewrite_outbound_message, data[field])
+    result = dict(data)
+    result[field] = rewritten
+    return result
+
+
 def install():
     global _installed
     if _installed:
@@ -151,6 +180,8 @@ def install():
         gid = data.get("group_id")
         is_send = api in {"send_group_msg", "send_group_forward_msg", "send_msg"} and gid is not None
         if not is_send:
+            # 私聊/无群号发送不进归档，但仍要避免大图占满同一条 WS。
+            data = await rewrite_media_payload(api, data)
             result = await original(self, api, **data)
             if api == "delete_msg":
                 state_store().execute("UPDATE outbound SET recalled_at=? WHERE bot_id=? AND message_id=?",
@@ -167,6 +198,7 @@ def install():
         data = dict(data)
         field = 'messages' if 'messages' in data else 'message'
         data[field] = wire_message(data.get(field, []))
+        data = await rewrite_media_payload(api, data)
         try:
             result = await original(self, api, **data)
         except Exception as exc:
