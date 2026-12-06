@@ -83,9 +83,10 @@ async def check(args):
         if not installed.is_file() or json.loads(installed.read_text())['version']!=want:
             raise ValueError('DSH/Mneme dependency version mismatch; run npm ci --ignore-scripts')
     print(f'PASS: Python, Node {version}, pinned DSH/Mneme')
-    from ai_runtime.source import reviewed_files
-    reviewed_files()
-    print('PASS: reviewed business source manifest matches deployed files')
+    from ai_runtime.source import snapshot_info
+    info = snapshot_info()
+    print(f'PASS: Git HEAD source snapshot {info["commit"][:12]} '
+          f'({info["files"]} files, {info["bytes"]} bytes) is exportable')
     if str(values.get('CS_AI_DSH_MODE', 'subprocess')).strip().lower() == 'daemon':
         check_dsh_daemon(values)
         print('PASS: resident DSH daemon health endpoint is ok')

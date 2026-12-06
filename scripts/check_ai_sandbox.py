@@ -29,9 +29,12 @@ async def main():
         sandbox=ScriptSandbox(fixture,root/"artifacts",source_root=source.root,files_root=files_root)
         code='''import csdata,json,os,socket
 from pathlib import Path
-assert Path("/source/plugins/fudu/__init__.py").is_file()
-assert "calc_roll_point" in Path("/source/plugins/fudu/__init__.index.md").read_text()
+assert Path("/source/plugins/major_hw/simulate.py").is_file()
+assert Path("/source/plugins/major_hw/INDEX.md").is_file()
+assert "calc_roll_point" in Path("/source/plugins/fudu/INDEX.md").read_text()
+assert Path("/source/SOURCE.md").read_text().count("Git HEAD") >= 1
 assert not Path("/source/.env.prod").exists()
+assert not Path("/source/.env.prod.example").exists()
 assert not Path("/source/.git").exists()
 assert not Path("/source/data").exists()
 for target in (Path("/source/plugins/fudu/__init__.py"), Path("/source/new-file.py")):
@@ -85,7 +88,7 @@ print("isolation fixture passed")
         assert sample.read_text(encoding="utf-8")=="fixture-file-content"
         assert sample.stat().st_mode & 0o222 == 0
         assert sorted(item.name for item in files_root.iterdir())==["1234abcd-sample.txt","1234abcd-shot.png"]
-        print("PASS: read-only reviewed source mount and function search; scoped broker, no inherited credentials, no Docker socket, read-only root, no network, cgroup memory/PID limits, artifact export")
+        print("PASS: read-only Git HEAD source mount and per-directory function index; scoped broker, no inherited credentials, no Docker socket, read-only root, no network, cgroup memory/PID limits, artifact export")
         print("PASS: read-only /files group-file mount (0444 readable, no writes, no new files) and pypdf/openpyxl/python-docx available")
         result=await sandbox.run("""import csdata
 csdata.configure_plot()

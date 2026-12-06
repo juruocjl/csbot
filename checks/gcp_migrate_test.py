@@ -230,7 +230,7 @@ ALLMSG_INIT = REPO / "plugins/allmsg/__init__.py"
 
 def load_lookup_timeout():
     raw = ALLMSG_INIT.read_bytes()
-    assert b"\r\n" not in raw, "plugins/allmsg/__init__.py must stay LF for the manifest"
+    assert b"\r\n" not in raw, "plugins/allmsg/__init__.py must stay LF in the repository"
     tree = ast.parse(raw.decode("utf-8"))
     function = next(
         node for node in tree.body

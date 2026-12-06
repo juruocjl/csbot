@@ -3,9 +3,7 @@
 使用内存 SQLite 与独立 elo_logic 模块，不连接生产库、不发送 QQ 消息。
 """
 
-import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -219,14 +217,21 @@ class EloQueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history, [(1000, 2476), (2000, 2530)])
 
 
-class SourceManifestTest(unittest.TestCase):
-    def test_manifest_hashes_match_modified_plugin_files(self):
-        manifest_path = ROOT / "ai_runtime" / "source-manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+class SourceSnapshotTest(unittest.TestCase):
+    """The ELO code the assistant reasons about must be in the HEAD source view.
+
+    There is no hand-maintained allowlist any more, so this is a coverage guard
+    rather than a hash bookkeeping chore.
+    """
+
+    def test_elo_plugin_files_reach_the_assistant_source_view(self):
+        from ai_runtime.source import reviewed_files
+
+        files = reviewed_files()
         for relative in ("plugins/cs_db_val/__init__.py", "plugins/cs/__init__.py"):
             with self.subTest(path=relative):
-                data = (ROOT / relative).read_bytes().replace(b"\r\n", b"\n")
-                self.assertEqual(manifest["files"][relative], hashlib.sha256(data).hexdigest())
+                self.assertIn(relative, files)
+                self.assertIn(b"def ", files[relative])
 
 
 if __name__ == "__main__":

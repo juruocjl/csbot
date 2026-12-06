@@ -52,7 +52,7 @@ class ScriptSandbox:
         with tempfile.TemporaryDirectory(prefix="csbot-broker-") as directory:
             # Docker mounts only this empty transport directory, never secrets,
             # model credentials, DB files or the Docker socket. Optional /source
-            # contains only the reviewed disposable snapshot, never the checkout.
+            # contains only the disposable Git HEAD snapshot, never the checkout.
             os.chmod(directory,0o755)
             socket_path = Path(directory)/"data.sock"
             server = await asyncio.start_unix_server(serve,str(socket_path),limit=32769)

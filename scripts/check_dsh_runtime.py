@@ -44,9 +44,12 @@ class Provider(BaseHTTPRequestHandler):
             delta={"role":"assistant","content":content};finish="stop"
         elif messages[-1].get("role")=="tool" and "SOURCE_READ_CASE" in str(messages):
             body = str(messages[-1].get("content"))
-            match = re.search(r'`([^`]+/plugins/fudu/__init__\.py)`', body)
+            # SOURCE.md states the per-turn root once and lists relative paths;
+            # this scripted "model" joins them like a real turn must.
+            match = re.search(r'本轮根目录（宿主）：`([^`]+)`', body)
             if match:
-                delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_source_code","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":match[1],"offset":330,"limit":100})}}]};finish="tool_calls"
+                file_path = match[1].rstrip('/\\') + '/plugins/fudu/__init__.py'
+                delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_source_code","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":file_path,"offset":330,"limit":100})}}]};finish="tool_calls"
             else:
                 delta={"role":"assistant","content":"Source checked."};finish="stop"
         elif messages[-1].get("role")=="tool":

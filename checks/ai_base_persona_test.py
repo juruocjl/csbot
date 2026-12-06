@@ -85,9 +85,11 @@ CORE_MARKERS = (
     DRIFT_RULE,
 )
 
-# SHA-256 of ``build_system_prompt("fish")`` as checked in at HEAD.  fish must
-# stay byte-for-byte identical while the dragon-only unlocks are introduced.
-FISH_PROMPT_SHA256 = "e97532195d0bf77c22abe4f586bd17d6712cea47fa1b45cbe0812acb95d964be"
+# SHA-256 of ``build_system_prompt("fish")`` as checked in at HEAD.  Any prompt
+# edit must be reviewed and this pin updated deliberately; the source-snapshot
+# sentence now describes the full Git HEAD export instead of a 15-file allowlist
+# (2026-12-06), so the pin moved with that reviewed change.
+FISH_PROMPT_SHA256 = "cac4f1d674c85a907fd86fcb651c6080115f2a51073548c67775dda07e489492"
 
 
 class AliasTest(unittest.TestCase):

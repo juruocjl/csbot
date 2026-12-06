@@ -503,33 +503,6 @@ def _system_text(body: dict) -> str:
     return json.dumps(body.get("messages") or [], ensure_ascii=False)
 
 
-def _patch_lf_source() -> None:
-    """Windows checkouts keep CRLF in the worktree; the manifest records LF bytes.
-
-    The Linux acceptance run exercises the unpatched boundary, so this shim only
-    re-checks the same normalized content on Windows rather than bypassing it.
-    """
-    if os.name != "nt":
-        return
-    import ast
-    import hashlib
-    import ai_runtime.source as source_mod
-
-    def lf_reviewed(repo=source_mod.REPO):
-        repo = Path(repo).resolve()
-        manifest = json.loads((repo / source_mod.MANIFEST).read_text())
-        result = {}
-        for name in source_mod.FILES:
-            content = (repo / name).read_bytes().replace(b"\r\n", b"\n")
-            if hashlib.sha256(content).hexdigest() != manifest["files"][name]:
-                raise ValueError(f"Source changed since review: {name}")
-            ast.parse(content.decode("utf-8"), filename=name)
-            result[name] = content
-        return result
-
-    source_mod.reviewed_files = lf_reviewed
-
-
 def _fake_sandbox() -> None:
     """Replace the Docker sandbox with a loopback fake for this acceptance run.
 
@@ -618,7 +591,6 @@ async def main() -> None:
         state_dir = root / "state"
         home = root / "home"
         _prepare_env(openai_port, deepseek_port, state_dir)
-        _patch_lf_source()
         _fake_sandbox()
 
         web_port, bridge_port = free_port(), free_port()
@@ -828,7 +800,7 @@ async def main() -> None:
                 read_only_memory=True,
             )
             birthday = _tool_result_text(result)
-            assert "本轮业务源码索引" in birthday, birthday[:1400]
+            assert "Git HEAD 全仓只读导出" in birthday, birthday[:1400]
             assert "SOURCE.md" in birthday, birthday[:1400]
             assert "暗号种子" in birthday, birthday[:1400]
             assert "not enabled" in birthday, birthday[:1400]
