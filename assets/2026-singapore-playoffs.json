@@ -1,0 +1,45 @@
+{
+  "playoff_start_match_count": 33,
+  "categories": ["4强", "2强", "冠军"],
+  "source": "https://majors.im/2026/singapore",
+  "matchups": [
+    ["G2", "Ninjas in Pyjamas"],
+    ["FUT", "Natus Vincere"],
+    ["Vitality", "1win"],
+    ["FURIA", "Spirit"]
+  ],
+  "teams": {
+    "FURIA": {
+      "seed": 1,
+      "alias": ["furi"]
+    },
+    "FUT": {
+      "seed": 2,
+      "alias": ["FUT Esports", "fut"]
+    },
+    "G2": {
+      "seed": 3,
+      "alias": ["G2 Esports", "g2"]
+    },
+    "Vitality": {
+      "seed": 4,
+      "alias": ["Team Vitality", "VIT", "vita"]
+    },
+    "1win": {
+      "seed": 5,
+      "alias": ["The One", "THE ONE", "1win Team", "1W", "1w"]
+    },
+    "Ninjas in Pyjamas": {
+      "seed": 6,
+      "alias": ["NIP", "NiP", "nip"]
+    },
+    "Natus Vincere": {
+      "seed": 7,
+      "alias": ["NAVI", "NaVi", "navi"]
+    },
+    "Spirit": {
+      "seed": 8,
+      "alias": ["Team Spirit", "spir"]
+    }
+  }
+}
