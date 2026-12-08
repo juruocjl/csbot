@@ -50,8 +50,36 @@ _SAFE_HEADERS = {
 }
 
 
+def _read_config_raw(name: str) -> str | None:
+    """依次读取环境变量与 NoneBot ``driver.config``（兼容 ``.env.prod``）。
+
+    ``csbot.service`` 由 NoneBot 直接加载 ``.env.prod`` 至 ``driver.config``，
+    不会把其中的键导出到 ``os.environ``；这里优先读 ``os.environ``（方便单测与
+    systemd 覆盖），缺省时再读 ``nonebot.get_driver().config``。
+    """
+    env_val = os.getenv(name)
+    if env_val is not None:
+        return env_val
+    try:
+        import nonebot
+
+        cfg = nonebot.get_driver().config
+    except Exception:
+        return None
+    for attr in (name.lower(), name):
+        val = getattr(cfg, attr, None)
+        if val is not None:
+            return str(val)
+    extra = getattr(cfg, "model_extra", None)
+    if isinstance(extra, dict):
+        for key in (name.lower(), name):
+            if key in extra and extra[key] is not None:
+                return str(extra[key])
+    return None
+
+
 def _env_int(name: str, default: int, *, minimum: int) -> int:
-    raw = os.getenv(name)
+    raw = _read_config_raw(name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -61,7 +89,7 @@ def _env_int(name: str, default: int, *, minimum: int) -> int:
 
 
 def _env_float(name: str, default: float, *, minimum: float) -> float:
-    raw = os.getenv(name)
+    raw = _read_config_raw(name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -74,8 +102,8 @@ def _env_float(name: str, default: float, *, minimum: float) -> float:
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
+    raw = _read_config_raw(name)
+    if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in _FALSE_VALUES
 
@@ -117,10 +145,10 @@ def resolve_token() -> str:
 
     返回值只用于常量时间比对，调用方严禁打印、回显或写日志。
     """
-    token = os.getenv("CS_INBOUND_MEDIA_TOKEN", "").strip()
+    token = (_read_config_raw("CS_INBOUND_MEDIA_TOKEN") or "").strip()
     if token:
         return token
-    return os.getenv("ONEBOT_ACCESS_TOKEN", "").strip()
+    return (_read_config_raw("ONEBOT_ACCESS_TOKEN") or "").strip()
 
 
 def sniff_image(data: bytes) -> tuple[str, str] | None:

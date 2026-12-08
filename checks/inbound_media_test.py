@@ -299,6 +299,40 @@ class SettingsTests(unittest.TestCase):
         with env(CS_INBOUND_MEDIA_TOKEN=None, ONEBOT_ACCESS_TOKEN=None):
             self.assertEqual(self.media.resolve_token(), "")
 
+    def test_driver_config_fallback_for_dotenv_prod(self):
+        import types
+        from unittest.mock import patch
+
+        fake_cfg = types.SimpleNamespace(
+            cs_inbound_media_token="from-dotenv-primary",
+            onebot_access_token="from-dotenv-onebot",
+            cs_inbound_media_ttl_seconds="45",
+        )
+        fake_nb = types.SimpleNamespace(
+            get_driver=lambda: types.SimpleNamespace(config=fake_cfg)
+        )
+        with patch.dict(sys.modules, {"nonebot": fake_nb}), env(
+            CS_INBOUND_MEDIA_TOKEN=None,
+            ONEBOT_ACCESS_TOKEN=None,
+            CS_INBOUND_MEDIA_TTL_SECONDS=None,
+        ):
+            self.assertEqual(self.media.resolve_token(), "from-dotenv-primary")
+            self.assertEqual(self.media.Settings.from_env().ttl_seconds, 45.0)
+        fake_cfg_fallback = types.SimpleNamespace(
+            onebot_access_token="from-dotenv-onebot",
+            model_extra={"cs_inbound_media_max_items": 64},
+        )
+        fake_nb_fallback = types.SimpleNamespace(
+            get_driver=lambda: types.SimpleNamespace(config=fake_cfg_fallback)
+        )
+        with patch.dict(sys.modules, {"nonebot": fake_nb_fallback}), env(
+            CS_INBOUND_MEDIA_TOKEN=None,
+            ONEBOT_ACCESS_TOKEN=None,
+            CS_INBOUND_MEDIA_MAX_ITEMS=None,
+        ):
+            self.assertEqual(self.media.resolve_token(), "from-dotenv-onebot")
+            self.assertEqual(self.media.Settings.from_env().max_items, 64)
+
 
 # --------------------------------------------------------------------- routes
 @unittest.skipUnless(TestClient is not None, "FastAPI is not installed")
