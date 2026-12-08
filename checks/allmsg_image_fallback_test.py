@@ -123,9 +123,24 @@ def _stub_plugins():
     sys.modules["plugins.allmsg.outgoing"] = outgoing
 
 
+def load_inbound_media():
+    """把真实入站暂存模块注册成 allmsg 的子模块，供相对导入命中。"""
+    name = "plugins.allmsg.inbound_media"
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "plugins/allmsg/inbound_media.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_allmsg():
     _stub_nonebot()
     _stub_plugins()
+    load_inbound_media()
     spec = importlib.util.spec_from_file_location("plugins.allmsg", ROOT / "plugins/allmsg/__init__.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules["plugins.allmsg"] = module
@@ -254,6 +269,62 @@ def test_repair_unpacks_nested_dict_and_cq_string(module):
     assert index_mock.await_count == 1
 
 
+def _store_inbound(module, raw=PNG, *, ttl=60.0, max_single=64 * 1024**2):
+    inbound = load_inbound_media()
+    inbound.media_store().clear()
+    return inbound, inbound.media_store().put(
+        raw,
+        "png",
+        "image/png",
+        ttl=ttl,
+        max_items=8,
+        max_total_bytes=128 * 1024**2,
+        max_single_bytes=max_single,
+    )
+
+
+def test_get_image_with_media_id_reads_memory(module):
+    inbound, media_id = _store_inbound(module)
+    bot = FakeBot({"media_id": media_id})  # 没有 base64，也不该再去要
+    data = asyncio.run(module.get_image(
+        "A.png",
+        "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=x&spec=0",
+        bot=bot,
+    ))
+    assert data == PNG
+    assert bot.calls == [("get_image", {"file": "A.png"})]
+
+
+def test_get_image_media_id_miss_or_expired_falls_back_to_base64(module):
+    inbound, media_id = _store_inbound(module, ttl=10.0)
+    inbound.media_store()._entries[media_id].expires_at = 0.0  # 模拟短 TTL 过期
+    encoded = base64.b64encode(PNG).decode("ascii")
+    bot = FakeBot({"media_id": media_id, "base64": encoded})
+    data = asyncio.run(module.get_image(
+        "A.png",
+        "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=x&spec=0",
+        bot=bot,
+    ))
+    assert data == PNG
+
+    bot = FakeBot({"media_id": "a" * 32 + ".png", "base64": encoded})
+    data = asyncio.run(module._get_image_via_onebot(bot, "A.png"))
+    assert data == PNG
+
+
+def test_get_image_media_id_over_limit_raises(module):
+    oversized = PNG + b"\x00" * (32 * 1024**2)
+    _inbound, media_id = _store_inbound(
+        module, oversized, max_single=40 * 1024**2)
+    bot = FakeBot({"media_id": media_id})
+    try:
+        asyncio.run(module._get_image_via_onebot(bot, "A.png"))
+    except ValueError as exc:
+        assert "exceeds download limit" in str(exc)
+    else:
+        raise AssertionError("oversized inbound image must be rejected")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="csbot-allmsg-test-") as tmp:
         cwd = Path.cwd()
@@ -267,6 +338,9 @@ def main():
             test_repair_reply_image_backfills_error_segment(module)
             test_repair_unpacks_real_dict_message(module)
             test_repair_unpacks_nested_dict_and_cq_string(module)
+            test_get_image_with_media_id_reads_memory(module)
+            test_get_image_media_id_miss_or_expired_falls_back_to_base64(module)
+            test_get_image_media_id_over_limit_raises(module)
             print("PASS: allmsg image fallback and quoted-image repair")
         finally:
             os.chdir(cwd)

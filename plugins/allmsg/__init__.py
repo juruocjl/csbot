@@ -256,17 +256,42 @@ def _url_needs_rkey(url: str) -> bool:
     return len(tail) < 2 or not tail[1].split("&", 1)[0]
 
 
+def _lookup_inbound_media(media_id: str):
+    """按 media_id 读取本进程入站暂存；模块/存储异常一律返回 None（fail-open）。"""
+    try:
+        from .inbound_media import lookup as _lookup
+    except Exception as exc:  # noqa: BLE001 - 离线加载/异常环境都回退旧路径
+        logger.warning(f"入站图片暂存模块不可用，回退旧路径: {type(exc).__name__}")
+        return None
+    try:
+        return _lookup(media_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"入站图片暂存读取失败，回退旧路径: {type(exc).__name__}")
+        return None
+
+
 async def _get_image_via_onebot(bot: Bot, file: str) -> bytes:
-    """llbot 已把原图落到本机时，get_image 会回传 base64，供跨机 csbot 消费。"""
+    """llbot 已把原图落到本机时，优先按 media_id 内存直读，回退 base64。"""
     result = await bot.call_api("get_image", file=file)
     if not isinstance(result, dict):
         raise ValueError("OneBot get_image returned no data")
+    limit = 32 * 1024**2
+    media_id = result.get("media_id")
+    if isinstance(media_id, str) and media_id.strip():
+        entry = _lookup_inbound_media(media_id.strip())
+        if entry is not None:
+            content, _mime = entry
+            if not content:
+                raise ValueError("image has no accessible bytes")
+            if len(content) > limit:
+                raise ValueError("image exceeds download limit")
+            return content
+        logger.warning("llbot get_image media_id 未命中或已过期，尝试兼容回退")
     encoded = result.get("base64")
     if not encoded:
         raise ValueError("OneBot get_image returned no base64")
     if encoded.startswith("data:"):
         encoded = encoded.split(",", 1)[-1]
-    limit = 32 * 1024**2
     if len(encoded) > limit * 4 // 3 + 32:
         raise ValueError("image exceeds download limit")
     content = base64.b64decode(encoded, validate=True)

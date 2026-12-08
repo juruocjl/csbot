@@ -1239,6 +1239,11 @@ from ..allmsg.outbound_media import register_routes as _register_outbound_media
 
 _register_outbound_media(app)
 
+# 入站大图直推暂存：POST /api/inbound-media/（鉴权 + 魔数校验 + 短 TTL）。
+from ..allmsg.inbound_media import register_routes as _register_inbound_media
+
+_register_inbound_media(app)
+
 PIC_IMAGE_EXTENSIONS = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 PIC_THUMBNAIL_CACHE_VERSION = "1"
 

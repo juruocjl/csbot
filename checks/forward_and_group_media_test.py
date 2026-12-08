@@ -48,6 +48,20 @@ def load_module(name, relative_path):
     return module
 
 
+def load_inbound_media():
+    """加载真实入站暂存模块，注册成 plugins.allmsg 子模块供延迟导入命中。"""
+    name = "plugins.allmsg.inbound_media"
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "plugins/allmsg/inbound_media.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def extract_function(relative_path, name, namespace):
     path = ROOT / relative_path
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1170,6 +1184,79 @@ class ReadForwardTest(GroupMediaBase):
         result = await media.read_forward(21, fetch_images=True)
         image = result["nodes"][0]["images"][0]
         self.assertIn("未返回可用的 url 或 base64", image["image_error"])
+        self.assertNotIn("full_path", image)
+        self.assertFalse(stub.calls)
+
+    def _inbound_media_id(self, raw: bytes) -> str:
+        inbound = load_inbound_media()
+        inbound.media_store().clear()
+        self.addCleanup(inbound.media_store().clear)
+        media_id = inbound.media_store().put(
+            raw,
+            "png",
+            "image/png",
+            ttl=180.0,
+            max_items=8,
+            max_total_bytes=128 * 1024**2,
+            max_single_bytes=64 * 1024**2,
+        )
+        self.assertIsNotNone(media_id)
+        return media_id
+
+    async def test_get_image_media_id_is_read_from_process_memory(self):
+        media_id = self._inbound_media_id(png_bytes())
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [
+                {"type": "image", "data": {"file": "img-1"}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map,
+            get_image={"media_id": media_id})
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertEqual(image["full_status"], "available")
+        self.assertTrue(Path(image["full_path"]).is_file())
+        self.assertEqual(bot.get_image_calls, [{"file": "img-1"}])
+        # 进程内存直读，零公网请求。
+        self.assertFalse(stub.calls)
+
+    async def test_get_image_media_id_miss_falls_back_to_url_and_base64(self):
+        target = "https://gchat.qpic.cn/gchatpic_new/1/2-3/0"
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [
+                {"type": "image", "data": {"file": "img-1"}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map,
+            payloads={target: png_bytes()},
+            get_image={"media_id": "a" * 32 + ".png", "url": target})
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertEqual(image["full_status"], "available")
+        self.assertEqual([call[0] for call in stub.calls], [target])
+
+        encoded = base64.b64encode(png_bytes()).decode("ascii")
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map,
+            get_image={"media_id": "b" * 32 + ".png", "base64": encoded})
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertEqual(image["full_status"], "available")
+        self.assertFalse(stub.calls)
+
+    async def test_get_image_media_id_over_limit_is_reported(self):
+        oversized = png_bytes() + b"\x00" * (MEDIA.MAX_FORWARD_IMAGE_BYTES + 1)
+        media_id = self._inbound_media_id(oversized)
+        forward_map = {"fwd-1": {"messages": [
+            {"sender": {"user_id": 1, "nickname": "A"}, "message": [
+                {"type": "image", "data": {"file": "img-1"}}]},
+        ]}}
+        media, host, bot, stub = self.make_forward_media(
+            [["forwardv2", "fwd-1"]], forward_map,
+            get_image={"media_id": media_id})
+        result = await media.read_forward(21, fetch_images=True)
+        image = result["nodes"][0]["images"][0]
+        self.assertIn("超过大小上限", image.get("image_error", ""))
         self.assertNotIn("full_path", image)
         self.assertFalse(stub.calls)
 

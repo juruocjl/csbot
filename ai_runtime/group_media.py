@@ -39,7 +39,7 @@ MAX_FORWARD_PAYLOAD_BYTES = 180 * 1024
 MAX_NODE_TEXT = 2000
 REDIRECT_LIMIT = 3
 DOWNLOAD_TIMEOUT_SECONDS = 20
-GET_IMAGE_TIMEOUT_SECONDS = 15
+GET_IMAGE_TIMEOUT_SECONDS = 25
 FILE_COUNT = 100
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,25 @@ FROM groupmsg g JOIN chat_message_index m ON m.record_id = g.id
 WHERE m.record_id = :rid AND m.group_id = :gid
 LIMIT 1
 """
+
+
+def _lookup_inbound_media(media_id: str):
+    """按 ``media_id`` 读取同进程入站暂存；导入/存储异常按未命中处理（fail-open）。
+
+    ``llbot`` 直推的大图只存在于 ``plugins/allmsg/inbound_media.py`` 的进程内存，
+    这里延迟导入（避免 ai_runtime 在无插件环境下被硬依赖），失败就回退旧
+    ``url``/``base64`` 路径，绝不让一张图拖死整条合并转发。
+    """
+    try:
+        from plugins.allmsg.inbound_media import lookup as lookup_inbound_media
+    except Exception as exc:  # noqa: BLE001 - 插件未加载时走兼容回退
+        logger.warning("入站图片暂存模块不可用，回退旧路径: %s", type(exc).__name__)
+        return None
+    try:
+        return lookup_inbound_media(media_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("入站图片暂存读取失败，回退旧路径: %s", type(exc).__name__)
+        return None
 
 
 def checked_at() -> str:
@@ -677,13 +696,24 @@ class GroupMedia:
         """节点无 URL 或公网下载失败时，让 llbot 按需取单图。
 
         llbot 与本后端不在同一台机器：返回的 ``file`` 可能是 Windows 本地路径，
-        绝不能当成本机路径读取，只接受公网 ``url`` 或内联 ``base64``。
+        绝不能当成本机路径读取，只接受 ``media_id`` 内存暂存、公网 ``url`` 或
+        内联 ``base64``。
         """
         bot = await self._bot()
         async with asyncio.timeout(GET_IMAGE_TIMEOUT_SECONDS):
             result = await bot.call_api("get_image", file=file_ref)
         if not isinstance(result, dict):
             raise ValueError("OneBot get_image 未返回图片数据")
+        media_id = result.get("media_id")
+        if isinstance(media_id, str) and media_id.strip():
+            entry = _lookup_inbound_media(media_id.strip())
+            if entry is not None:
+                content, _mime = entry
+                if not content or len(content) > MAX_FORWARD_IMAGE_BYTES:
+                    raise ValueError("转发图片超过大小上限")
+                # 复用全部 Pillow 校验、像素上限与私有缓存落盘。
+                return await asyncio.to_thread(self._store_private_image, content)
+            logger.warning("get_image 返回的 media_id 未命中或已过期，尝试兼容回退")
         encoded = result.get("base64")
         url = self._url_from(result)
         if url:
