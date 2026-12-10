@@ -62,6 +62,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 from typing import Any, Iterator, Mapping
 
@@ -665,13 +666,18 @@ def _session_decision(source: Path, destination: Path, overwrite: bool) -> str:
 SESSION_FILENAMES = ('session.v3.jsonl.zstd', 'session.v3.jsonl')
 
 
-def session_target(state_dir: Path, scope: str, filename: str = 'session.v3.jsonl') -> Path:
-    """The subprocess harness session path for one scope and its local workspace."""
+def session_target(state_dir: Path, scope: str) -> Path:
+    """The subprocess harness session path for one scope and its local workspace.
+
+    Subprocess mode uses ``--profile sdk-minimal`` whose persistence backend
+    defaults to ``compression: "none"`` (``session.v3.jsonl``), whereas the
+    resident web daemon writes zstd-compressed ``session.v3.jsonl.zstd``.
+    """
     return (
         state_dir / 'scopes' / scope / 'harness' / 'sessions'
         / project_key(local_workspace(state_dir, scope))
         / encode_segment('csbot-' + scope)
-        / filename
+        / 'session.v3.jsonl'
     )
 
 
@@ -693,7 +699,7 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
             source = session_dir / filename
             if source.is_symlink() or not source.is_file():
                 continue
-            destination = session_target(state_dir, scope, filename)
+            destination = session_target(state_dir, scope)
             entries.append({
                 'scope': scope,
                 'prefix': scope_prefix(scope),
@@ -701,6 +707,7 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
                 'destination': destination,
                 'action': _session_decision(source, destination, overwrite),
             })
+            break
 
     # Two different project directories may claim the same scope; keep the
     # newest log deterministically instead of silently overwriting by scan order.
@@ -722,17 +729,42 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
     return sorted(by_destination.values(), key=lambda item: item['scope'])
 
 
+def _decompress_zstd(source: Path, destination: Path) -> None:
+    """Decompress a ``.zstd`` session log using Node's built-in ``node:zlib``."""
+    node = shutil.which('node')
+    if not node:
+        raise MigrationError('node executable is required to decompress .zstd session logs')
+    script = (
+        "const fs = require('node:fs'), zlib = require('node:zlib');"
+        "const out = zlib.zstdDecompressSync(fs.readFileSync(process.argv[1]));"
+        "fs.writeFileSync(process.argv[2], out);"
+    )
+    result = subprocess.run(
+        [node, '-e', script, str(source), str(destination)],
+        capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode != 0:
+        raise MigrationError(f'failed to decompress {source.name}: {result.stderr.strip()[:200]}')
+
+
 def _install_session(source: Path, destination: Path) -> None:
-    """Copy one session log atomically, preserving its mtime and 0600 mode."""
+    """Copy (or zstd-decompress) one session log atomically, preserving mtime and 0600 mode."""
     descriptor, temporary_name = tempfile.mkstemp(
         prefix='.session-', suffix='.tmp', dir=str(destination.parent))
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        shutil.copyfile(source, temporary)
+        if source.name.endswith('.zstd'):
+            _decompress_zstd(source, temporary)
+        else:
+            shutil.copyfile(source, temporary)
         shutil.copystat(source, temporary)
         _private(temporary)
         os.replace(temporary, destination)
+        # Remove any stale opposite-compression sibling that would trigger DSH encodingMismatch.
+        stale_zstd = destination.with_name(destination.name + '.zstd')
+        if stale_zstd != destination and stale_zstd.is_file() and not stale_zstd.is_symlink():
+            stale_zstd.unlink(missing_ok=True)
     except BaseException:
         try:
             temporary.unlink()
