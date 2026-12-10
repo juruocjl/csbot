@@ -317,8 +317,14 @@ def render_profile(env):
                 "searchMaxQueries":2,"searchMaxResults":6,"searchTimeoutMs":45000,
                 "fetchTimeoutMs":18000,"fetchMaxOutputChars":300000}}
         ]})
-    if env.get("CSBOT_SESSION_COMPRESSION") == "zstd":
-        profile.append({"id": "sessions", "config": {"compression": "zstd"}})
+    if env.get("CSBOT_SESSION_COMPRESSION") == "zstd" and env.get("CSBOT_SESSIONS_ROOT"):
+        profile.append({
+            "id": "sessions",
+            "config": {
+                "root": env["CSBOT_SESSIONS_ROOT"],
+                "compression": "zstd",
+            },
+        })
     return profile
 
 
@@ -834,6 +840,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     pass
             if session_compression == "zstd":
                 env["CSBOT_SESSION_COMPRESSION"] = "zstd"
+                env["CSBOT_SESSIONS_ROOT"] = str(sessions_dir)
             if read_only_memory:
                 # Read-only group memory snapshot: retrieval only, never distill.
                 env["CSBOT_MEMORY_READONLY"]="1"
