@@ -773,18 +773,50 @@ def _install_session(source: Path, destination: Path) -> None:
         raise
 
 
+def _prune_duplicate_project_sessions(destination: Path, scope: str) -> int:
+    """Remove stale copies of ``csbot-<scope>`` left under old host project dirs.
+
+    DSH scans every project directory beneath ``harness/sessions/`` and fails
+    closed if the same session id exists in two project directories (for
+    example a legacy ``--home-ubuntu-...`` copy alongside the new Windows path).
+    """
+    session_seg = encode_segment('csbot-' + scope)
+    current_project = destination.parent.parent
+    sessions_root = current_project.parent
+    if not sessions_root.is_dir():
+        return 0
+    removed = 0
+    for sibling in sorted(sessions_root.iterdir()):
+        if sibling == current_project or sibling.is_symlink() or not sibling.is_dir():
+            continue
+        duplicate = sibling / session_seg
+        if duplicate.is_dir() and not duplicate.is_symlink():
+            shutil.rmtree(duplicate, ignore_errors=False)
+            removed += 1
+            try:
+                if not any(sibling.iterdir()):
+                    sibling.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
 def apply_sessions(state_dir: Path, overwrite: bool = False,
                    entries: list[dict] | None = None) -> dict:
     """Copy session logs according to the plan; idempotent and never clobbers."""
     entries = plan_sessions(state_dir, overwrite=overwrite) if entries is None else entries
-    result = {'migrated': 0, 'skipped': 0, 'replaced': 0}
+    result = {'migrated': 0, 'skipped': 0, 'replaced': 0, 'deduplicated': 0}
     for entry in entries:
         action = _session_decision(entry['source'], entry['destination'], overwrite)
         if action in ('identical', 'stale'):
             result['skipped'] += 1
+            result['deduplicated'] += _prune_duplicate_project_sessions(
+                entry['destination'], entry['scope'])
             continue
         _prepare_parents(entry['destination'].parent, state_dir)
         _install_session(entry['source'], entry['destination'])
+        result['deduplicated'] += _prune_duplicate_project_sessions(
+            entry['destination'], entry['scope'])
         if action == 'replace':
             result['replaced'] += 1
         result['migrated'] += 1
