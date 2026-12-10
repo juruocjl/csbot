@@ -397,11 +397,16 @@ def render_profile(env):
         ]})
     if env.get("CSBOT_WEB_ENABLED")=="1":
         profile.append({"insert":[
-            {"id":"web","name":"@deepseek-ai/dsh-web","config":{}},
+            {"id":"web","name":"@deepseek-ai/dsh-web","config":{
+                "searchProvider":"deepseek-official","fetchProvider":"csbot-public"}},
             {"id":"web-search-deepseek","name":"@deepseek-ai/dsh-web-search-deepseek","config":{
                 "apiKeyEnv":"CSBOT_SEARCH_API_KEY","baseURL":env["CSBOT_SEARCH_URL"],
                 "model":env["CSBOT_SEARCH_MODEL"],"maxTokens":2048,"maxUses":2}},
             {"id":"web-fetch-http","name":"@deepseek-ai/dsh-web-fetch-http","config":{
+                "maxResponseBytes":500000,"maxBodyChars":300000,"timeoutMs":15000,"maxRedirects":3}},
+            # This block is appended after `replace()`, so the local module path
+            # must already be resolved here.
+            {"id":"csbot-public-fetch","name":str(RUNTIME/"dsh/public-fetch.mjs"),"config":{
                 "maxResponseBytes":500000,"maxBodyChars":300000,"timeoutMs":15000,"maxRedirects":3}},
             {"id":"tool-web","name":"@deepseek-ai/dsh-tool-web","config":{
                 "searchMaxQueries":2,"searchMaxResults":6,"searchTimeoutMs":45000,

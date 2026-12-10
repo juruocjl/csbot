@@ -451,6 +451,7 @@ function main() {
 
   if (config.webEnabled) {
     overlay.push(
+      {id: 'web', config: {searchProvider: 'deepseek-official', fetchProvider: 'csbot-public'}},
       {id: 'tool-web', disabled: false, config: {searchMaxQueries: 2, searchMaxResults: 6, searchTimeoutMs: 45000, fetchTimeoutMs: 18000, fetchMaxOutputChars: 300000}},
       {
         id: 'web-search-deepseek',
@@ -463,6 +464,8 @@ function main() {
         },
       },
       {id: 'web-fetch-http', config: {maxResponseBytes: 500000, maxBodyChars: 300000, timeoutMs: 15000, maxRedirects: 3}},
+      {id: 'csbot-public-fetch', name: join(HERE, 'public-fetch.mjs'),
+        config: {maxResponseBytes: 500000, maxBodyChars: 300000, timeoutMs: 15000, maxRedirects: 3}},
     );
   }
 

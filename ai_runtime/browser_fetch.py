@@ -14,6 +14,13 @@ metadata and non-HTTP(S) targets are refused fail-closed, and the CDP
 `remoteIPAddress` of every response is checked again so a DNS-rebinding answer
 cannot smuggle content back.
 
+One documented exception covers Clash Verge / mihomo fake-IP: a resolvable
+public hostname whose DNS answers are all inside 198.18.0.0/15 may pass, because
+the local TUN adapter maps that fake address back to the real domain.  IP
+literals (including 198.18.0.1), local-only hostnames and every genuinely
+private answer remain blocked.  Set `CS_AI_BROWSER_FETCH_ALLOW_FAKE_IP=0` to
+disable the exception.
+
 The module deliberately has no NoneBot dependency: it is imported by the DSH
 runner and exercised directly by offline unit tests.
 """
@@ -62,6 +69,9 @@ _IPV6_BLOCKED_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     '64:ff9b::/96', '64:ff9b:1::/48', '::/96', 'fc00::/7', 'fe80::/10',
     'ff00::/8', '100::/64', '2001:db8::/32', '::1/128', '::/128', 'fec0::/10',
 ))
+# Clash Verge / mihomo fake-IP pool. This range is never a real destination;
+# under TUN it stands for the public hostname that produced the answer.
+_CLASH_FAKE_IP_NETWORKS = (ipaddress.ip_network('198.18.0.0/15'),)
 _NUMERIC_LABEL = re.compile(r'^(?:0[xX][0-9a-fA-F]+|[0-9]+)$')
 
 _DISABLE_JS = r"""
@@ -216,6 +226,37 @@ def is_public_ip(raw_ip):
     )
 
 
+def is_clash_fake_ip(raw_ip):
+    """True only for an IPv4 answer inside Clash's 198.18.0.0/15 fake-IP pool."""
+    text = str(raw_ip or '').strip()
+    if text.startswith('[') and text.endswith(']'):
+        text = text[1:-1].strip()
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is None:
+            return False
+        address = address.ipv4_mapped
+    return any(address in network for network in _CLASH_FAKE_IP_NETWORKS)
+
+
+def fake_ip_allowed(allow_fake_ip=None):
+    """Whether the documented Clash fake-IP exception is active."""
+    if allow_fake_ip is not None:
+        return bool(allow_fake_ip)
+    return os.getenv('CS_AI_BROWSER_FETCH_ALLOW_FAKE_IP', '1').strip().lower() not in (
+        '0', 'false', 'no', 'off')
+
+
+def is_allowed_resolved_ip(raw_ip, allow_fake_ip=None):
+    """Public unicast, or a Clash fake-IP answer when that exception is enabled."""
+    if is_public_ip(raw_ip):
+        return True
+    return fake_ip_allowed(allow_fake_ip) and is_clash_fake_ip(raw_ip)
+
+
 def validate_url_syntax(raw_url):
     """Validate an anonymous public HTTP(S) URL; return (url, host, port)."""
     if not isinstance(raw_url, str):
@@ -287,8 +328,14 @@ def _resolver_addresses(result):
     return [address for address in addresses if address]
 
 
-async def resolve_and_validate_url(raw_url, *, resolver=None, dns_timeout=5.0):
-    """Resolve a URL's host and fail closed on any non-public answer."""
+async def resolve_and_validate_url(raw_url, *, resolver=None, dns_timeout=5.0,
+                                   allow_fake_ip=None):
+    """Resolve a URL's host and fail closed on any non-public answer.
+
+    ``allow_fake_ip`` (default from ``CS_AI_BROWSER_FETCH_ALLOW_FAKE_IP``) only
+    admits Clash 198.18.0.0/15 answers for a syntactically public hostname; an IP
+    literal still has to be public, so ``http://198.18.0.1/`` stays blocked.
+    """
     normalized_url, host, port = validate_url_syntax(raw_url)
     try:
         ipaddress.ip_address(host)
@@ -296,6 +343,7 @@ async def resolve_and_validate_url(raw_url, *, resolver=None, dns_timeout=5.0):
         pass
     else:
         return normalized_url, [host]
+    effective_fake_ip = fake_ip_allowed(allow_fake_ip)
     try:
         if resolver is None:
             result = await _default_resolver(host, port, dns_timeout)
@@ -311,7 +359,7 @@ async def resolve_and_validate_url(raw_url, *, resolver=None, dns_timeout=5.0):
     if not addresses:
         raise BrowserFetchError(f'Could not resolve host: {host}')
     for address in addresses:
-        if not is_public_ip(address):
+        if not (is_public_ip(address) or (effective_fake_ip and is_clash_fake_ip(address))):
             raise BrowserFetchError(f'Blocked URL resolving to non-public IP: {host}')
     return normalized_url, addresses
 
@@ -358,13 +406,15 @@ async def _abort_quietly(request, error_code):
         pass
 
 
-async def _render(page, normalized_url, *, resolver, timeout_seconds, max_chars):
+async def _render(page, normalized_url, *, resolver, timeout_seconds, max_chars,
+                  allow_fake_ip=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     blocked_error = None
     blocked_subresources = 0
     pending_tasks = set()
     active_requests = set()
+    effective_fake_ip = fake_ip_allowed(allow_fake_ip)
 
     def _remember_blocked(error):
         nonlocal blocked_error
@@ -389,7 +439,9 @@ async def _render(page, normalized_url, *, resolver, timeout_seconds, max_chars)
         try:
             response = (event or {}).get('response') or {}
             remote_ip = response.get('remoteIPAddress')
-            if remote_ip and not is_public_ip(str(remote_ip)):
+            if remote_ip and not (
+                    is_public_ip(str(remote_ip))
+                    or (effective_fake_ip and is_clash_fake_ip(str(remote_ip)))):
                 _remember_blocked(BrowserFetchError(
                     'Blocked response from a non-public remote IP'))
         except Exception:
@@ -428,7 +480,8 @@ async def _render(page, normalized_url, *, resolver, timeout_seconds, max_chars)
                     await request.continue_()
                     return
                 try:
-                    await resolve_and_validate_url(raw_url, resolver=resolver)
+                    await resolve_and_validate_url(
+                        raw_url, resolver=resolver, allow_fake_ip=allow_fake_ip)
                 except BrowserFetchError as exc:
                     if is_main:
                         _remember_blocked(exc)
@@ -546,9 +599,10 @@ async def _render(page, normalized_url, *, resolver, timeout_seconds, max_chars)
 
 async def fetch_page_with_browser(url, *, pool=None, resolver=None,
                                   timeout_seconds=None, max_chars=None,
-                                  max_concurrency=None):
+                                  max_concurrency=None, allow_fake_ip=None):
     """Render one public page in the resident Chromium and extract visible text."""
-    normalized_url, _ = await resolve_and_validate_url(url, resolver=resolver)
+    normalized_url, _ = await resolve_and_validate_url(
+        url, resolver=resolver, allow_fake_ip=allow_fake_ip)
     effective_timeout = _effective_timeout(timeout_seconds)
     effective_max_chars = _effective_max_chars(max_chars)
     limit = _effective_max_concurrency(max_concurrency)
@@ -557,7 +611,8 @@ async def fetch_page_with_browser(url, *, pool=None, resolver=None,
         async def render(page):
             return await _render(
                 page, normalized_url, resolver=resolver,
-                timeout_seconds=effective_timeout, max_chars=effective_max_chars)
+                timeout_seconds=effective_timeout, max_chars=effective_max_chars,
+                allow_fake_ip=allow_fake_ip)
         return await (pool or screenshot_browser).run(render)
 
     async with _semaphore_for(limit):

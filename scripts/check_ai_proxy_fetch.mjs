@@ -9,6 +9,7 @@ import {execFileSync} from 'node:child_process';
 import test from 'node:test';
 import {ProxyFetchProvider, validateProxyUrl} from '../ai_runtime/dsh/proxy-fetch.mjs';
 import {getGlobalDispatcher} from '../ai_runtime/dsh/node_modules/undici/index.js';
+import {WebError} from '../ai_runtime/dsh/node_modules/@deepseek-ai/dsh-web/lib/index.js';
 
 test('proxy URL is fixed by the operator and accepts only unauthenticated loopback HTTP', () => {
   assert.equal(validateProxyUrl('http://127.0.0.1:7891'), 'http://127.0.0.1:7891');
@@ -90,7 +91,68 @@ test('proxy transport preserves native public URL, redirect, size and cancellati
   }
 });
 
-test('proxied HTTPS preserves SNI and certificate hostname verification', () => {
+test('Clash fake-IP answers are delegated to the proxy by hostname', async t => {
+  const tunnels = [], sockets = new Set();
+  const proxy = http.createServer();
+  proxy.on('connection', socket => {sockets.add(socket); socket.on('close', () => sockets.delete(socket));});
+  proxy.on('connect', (req, socket) => {
+    tunnels.push(req.url);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', () => {
+      socket.end('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nfake-ip fixture');
+    });
+  });
+  proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
+  const uri = `http://127.0.0.1:${proxy.address().port}`;
+  const fake = async () => [{address: '198.18.0.19', family: 4}];
+  try {
+    await t.test('a resolver returning fake-IP CONNECTs the original hostname', async () => {
+      const result = await new ProxyFetchProvider(uri, {}, fake)
+        .fetch({url: 'http://www.vsgg.com/zh/match/valorant/158335/preview'});
+      assert.equal(result.body.content, 'fake-ip fixture');
+      assert.equal(tunnels.at(-1), 'www.vsgg.com:80');
+    });
+    await t.test('the native rejection delegates only after a raw all-fake answer', async () => {
+      const count = tunnels.length;
+      const rejecting = async () => {
+        throw new WebError('URL hostname "www.vsgg.com" resolves to a non-public IP address', 'WEB_BLOCKED_URL');
+      };
+      await new ProxyFetchProvider(uri, {}, rejecting, async () => [{address: '198.18.0.19', family: 4}])
+        .fetch({url: 'http://www.vsgg.com/x'});
+      assert.equal(tunnels.length, count + 1);
+      for (const answers of ([[{address: '93.184.216.34', family: 4}],
+        [{address: '10.0.0.5', family: 4}], []]))
+        await assert.rejects(
+          new ProxyFetchProvider(uri, {}, rejecting, async () => answers).fetch({url: 'http://www.vsgg.com/x'}),
+          {code: 'WEB_BLOCKED_URL'});
+      assert.equal(tunnels.length, count + 1);
+    });
+    await t.test('a mixed fake/private set and local names never reach the proxy', async () => {
+      const count = tunnels.length;
+      const mixed = async () => [{address: '198.18.0.19', family: 4}, {address: '10.0.0.5', family: 4}];
+      await assert.rejects(new ProxyFetchProvider(uri, {}, mixed)
+        .fetch({url: 'https://example.com/'}), {code: 'WEB_BLOCKED_URL'});
+      for (const url of ['http://foo.local/', 'http://localhost/', 'http://printer.internal/'])
+        await assert.rejects(new ProxyFetchProvider(uri, {}, fake).fetch({url}), {code: 'WEB_BLOCKED_URL'});
+      assert.equal(tunnels.length, count);
+    });
+    await t.test('fake-IP never licenses a literal address', async () => {
+      const count = tunnels.length;
+      for (const url of ['http://198.18.0.1/', 'http://198.19.1.1/',
+        'http://127.0.0.1/', 'http://10.0.0.1/', 'http://169.254.169.254/',
+        'http://100.64.0.1/'])
+        await assert.rejects(new ProxyFetchProvider(uri).fetch({url}), {code: 'WEB_BLOCKED_URL'});
+      assert.equal(tunnels.length, count);
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => proxy.close(resolve));
+  }
+});
+
+test('proxied HTTPS preserves SNI and certificate hostname verification', t => {
+  try { execFileSync('openssl', ['version'], {stdio: 'ignore'}); }
+  catch { t.skip('openssl is not installed on this host'); return; }
   const directory = mkdtempSync(join(tmpdir(), 'csbot-proxy-tls-'));
   const key = join(directory, 'fixture.key'), cert = join(directory, 'fixture.pem');
   try {

@@ -279,6 +279,30 @@ class SsrfClassificationTests(unittest.TestCase):
             with self.subTest(address=address):
                 self.assertTrue(BF.is_public_ip(address))
 
+    def test_clash_fake_ip_range_is_classified_separately(self):
+        for address in ('198.18.0.19', '198.18.255.255', '198.19.0.1',
+                        '198.19.255.255', '::ffff:198.18.0.19'):
+            with self.subTest(address=address):
+                self.assertTrue(BF.is_clash_fake_ip(address))
+                self.assertFalse(BF.is_public_ip(address))
+        for address in ('198.17.255.255', '198.20.0.1', '10.0.0.1',
+                        '127.0.0.1', '93.184.216.34', '2606:4700:4700::1111',
+                        'not-an-ip', ''):
+            with self.subTest(address=address):
+                self.assertFalse(BF.is_clash_fake_ip(address))
+
+    def test_fake_ip_never_relaxes_private_or_literal_checks(self):
+        self.assertTrue(BF.is_allowed_resolved_ip('198.18.0.19'))
+        self.assertFalse(BF.is_allowed_resolved_ip('198.18.0.19', allow_fake_ip=False))
+        for address in ('10.0.0.1', '127.0.0.1', '169.254.169.254',
+                        '100.64.0.1', '192.168.1.1', '::1'):
+            with self.subTest(address=address):
+                self.assertFalse(BF.is_allowed_resolved_ip(address, allow_fake_ip=True))
+        with patch.dict(os.environ, {'CS_AI_BROWSER_FETCH_ALLOW_FAKE_IP': '0'}):
+            self.assertFalse(BF.is_allowed_resolved_ip('198.18.0.19'))
+        with patch.dict(os.environ, {'CS_AI_BROWSER_FETCH_ALLOW_FAKE_IP': '1'}):
+            self.assertTrue(BF.is_allowed_resolved_ip('198.18.0.19'))
+
     def test_non_public_addresses_are_rejected(self):
         blocked = [
             '0.0.0.0', '10.1.2.3', '100.64.0.1', '100.91.58.65', '100.101.30.74',
@@ -386,6 +410,40 @@ class DnsValidationTests(unittest.IsolatedAsyncioTestCase):
             raise OSError('dns down')
         with self.assertRaises(BF.BrowserFetchError):
             await BF.resolve_and_validate_url('https://example.com/', resolver=broken)
+
+    async def test_clash_fake_ip_answers_pass_for_a_public_hostname(self):
+        async def resolver(host, port):
+            self.assertEqual(host, 'www.vsgg.com')
+            return ['198.18.0.19']
+
+        url, addresses = await BF.resolve_and_validate_url(
+            'https://www.vsgg.com/zh/match/valorant/158335/preview', resolver=resolver)
+        self.assertEqual(url, 'https://www.vsgg.com/zh/match/valorant/158335/preview')
+        self.assertEqual(addresses, ['198.18.0.19'])
+        with self.assertRaises(BF.BrowserFetchError):
+            await BF.resolve_and_validate_url(
+                'https://www.vsgg.com/', resolver=resolver, allow_fake_ip=False)
+
+    async def test_fake_ip_exception_still_rejects_literals_and_mixed_private(self):
+        for url in ('http://198.18.0.1/', 'http://198.19.1.1/',
+                    'http://127.0.0.1/', 'http://10.0.0.1/',
+                    'http://192.168.1.1/', 'http://169.254.169.254/',
+                    'http://100.64.0.1/', 'http://localhost/'):
+            with self.subTest(url=url):
+                with self.assertRaises(BF.BrowserFetchError):
+                    await BF.resolve_and_validate_url(url, allow_fake_ip=True)
+
+        async def mixed(host, port):
+            return ['198.18.0.19', '10.0.0.5']
+
+        async def private(host, port):
+            return ['10.0.0.5']
+
+        for resolver in (mixed, private):
+            with self.subTest(resolver=resolver.__name__):
+                with self.assertRaises(BF.BrowserFetchError):
+                    await BF.resolve_and_validate_url(
+                        'https://example.com/', resolver=resolver, allow_fake_ip=True)
 
     async def test_ip_literal_skips_dns(self):
         def forbidden(host, port):
@@ -616,6 +674,28 @@ class BrowserFetchFlowTests(unittest.IsolatedAsyncioTestCase):
         result = await self.fetch('https://example.com/')
         self.assertEqual(result['text'], 'public ok')
 
+    async def test_clash_fake_ip_answers_and_remote_ip_are_accepted(self):
+        self.launcher.scripts = [PageScript(
+            text='fake-ip page',
+            requests=[{'url': 'https://example.com/article',
+                       'resource_type': 'document', 'navigation': True}],
+            cdp_events=[{'response': {'remoteIPAddress': '198.18.0.19'}}])]
+
+        async def fake_dns(host, port):
+            return ['198.18.0.19']
+
+        result = await self.fetch('https://example.com/article', resolver=fake_dns)
+        self.assertEqual(result['text'], 'fake-ip page')
+        self.assertEqual(result['requested_url'], 'https://example.com/article')
+
+        # A private remote address is still fatal even when fake-IP is allowed.
+        self.launcher.scripts = [PageScript(
+            text='must not leak',
+            cdp_events=[{'response': {'remoteIPAddress': '10.0.0.5'}}])]
+        with self.assertRaises(BF.BrowserFetchError) as caught:
+            await self.fetch('https://example.com/', resolver=fake_dns)
+        self.assertIn('non-public remote IP', str(caught.exception))
+
     async def test_hard_timeout_raises_browser_fetch_error_and_keeps_the_pool(self):
         self.launcher.scripts = [PageScript(hold=10.0), PageScript(text='recovered')]
         with self.assertRaises(BF.BrowserFetchError) as caught:
@@ -669,7 +749,8 @@ class BrowserFetchFlowTests(unittest.IsolatedAsyncioTestCase):
 # JS bridge and runner integration
 # --------------------------------------------------------------------------
 class JsBridgeTests(unittest.TestCase):
-    MODULES = ('browser-fetch.mjs', 'daemon-bridge.mjs', 'bridge.mjs', 'daemon-launch.mjs')
+    MODULES = ('browser-fetch.mjs', 'proxy-fetch.mjs', 'public-fetch.mjs',
+               'daemon-bridge.mjs', 'bridge.mjs', 'daemon-launch.mjs')
 
     def test_es_modules_parse(self):
         for name in self.MODULES:
