@@ -662,13 +662,16 @@ def _session_decision(source: Path, destination: Path, overwrite: bool) -> str:
     return 'stale'
 
 
-def session_target(state_dir: Path, scope: str) -> Path:
+SESSION_FILENAMES = ('session.v3.jsonl.zstd', 'session.v3.jsonl')
+
+
+def session_target(state_dir: Path, scope: str, filename: str = 'session.v3.jsonl') -> Path:
     """The subprocess harness session path for one scope and its local workspace."""
     return (
         state_dir / 'scopes' / scope / 'harness' / 'sessions'
         / project_key(local_workspace(state_dir, scope))
         / encode_segment('csbot-' + scope)
-        / 'session.v3.jsonl'
+        / filename
     )
 
 
@@ -685,17 +688,19 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
         if match is None:
             continue
         scope = match.group(1)
-        source = candidate / f'csbot-{scope}' / 'session.v3.jsonl'
-        if source.is_symlink() or not source.is_file():
-            continue
-        destination = session_target(state_dir, scope)
-        entries.append({
-            'scope': scope,
-            'prefix': scope_prefix(scope),
-            'source': source,
-            'destination': destination,
-            'action': _session_decision(source, destination, overwrite),
-        })
+        session_dir = candidate / f'csbot-{scope}'
+        for filename in SESSION_FILENAMES:
+            source = session_dir / filename
+            if source.is_symlink() or not source.is_file():
+                continue
+            destination = session_target(state_dir, scope, filename)
+            entries.append({
+                'scope': scope,
+                'prefix': scope_prefix(scope),
+                'source': source,
+                'destination': destination,
+                'action': _session_decision(source, destination, overwrite),
+            })
 
     # Two different project directories may claim the same scope; keep the
     # newest log deterministically instead of silently overwriting by scan order.

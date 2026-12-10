@@ -53,7 +53,7 @@ param(
 
     [int]$Port = 5432,
 
-    [string]$BindAddress = '127.0.0.1',
+    [string]$BindAddress = 'localhost',
 
     [string]$PwFile
 )
@@ -236,7 +236,7 @@ if ($Action -eq 'start') {
         exit 0
     }
 
-    $serverLog = Join-Path $dataPath 'server.log'
+    $serverLog = Join-Path (Split-Path -Parent $dataPath) 'pg15-server.log'
     Write-Host ("Starting PostgreSQL (DataDir: {0}) ..." -f $dataPath)
     & $pgCtl start -D $dataPath -l $serverLog -w
     $startExitCode = $LASTEXITCODE
