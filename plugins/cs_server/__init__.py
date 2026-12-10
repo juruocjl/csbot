@@ -3611,3 +3611,13 @@ async def ai_generated_image(image_id: str,thumbnail: bool=False,info: AuthSessi
         with cache.lease(rows[0]['digest']) as path:data=path.read_bytes()
     except FileNotFoundError:raise HTTPException(410,'原图已被 LRU 淘汰，缩略图仍可查看')
     return Response(data,media_type=image['mime'] or 'image/png',headers={'Cache-Control':'private, no-store'})
+
+# Optional built-in static hosting for the single-host Windows deployment (no
+# nginx).  Registered last so every explicit API route above keeps precedence;
+# disabled unless CS_LOCAL_STATIC_ENABLE=1.
+try:
+    from ai_runtime import local_static as _local_static
+    _local_static.register(app)
+except Exception as _static_exc:  # never break the plugin over optional hosting
+    logger.warning(f"local static hosting unavailable: {_static_exc!r}")
+

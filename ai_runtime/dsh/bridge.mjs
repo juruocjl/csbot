@@ -12,6 +12,15 @@ import {Agent, Pool, ProxyAgent, setGlobalDispatcher} from 'undici';
 
 export const name = 'csbot-bridge';
 export const inject = ['agents', 'sessionPersistence', 'compaction', 'tools', 'systemPrompt', 'llm'];
+// Windows paths are case-insensitive, so an authorized file can be spelled with
+// different letter case (`C:\Users` vs `c:\users`). Allowlist keys and the
+// workspace prefix test therefore fold case on win32 only; POSIX keeps the
+// strict byte-for-byte comparison.
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32';
+const normalizePathKey = p => {
+  const text = String(p);
+  return CASE_INSENSITIVE_PATHS ? text.toLowerCase() : text;
+};
 const emit = value => process.stdout.write('CSBOT:' + JSON.stringify(value) + '\n');
 // Pipe writes over 64 KiB buffer in Node; wait for stdout to drain before exit
 // so tool-heavy turns (such as full-retrieval birthday wishes) never truncate.
@@ -262,11 +271,12 @@ export function apply(ctx) {
       for (const chunk of chunks) if (chunk.type==='usage') yield chunk;
       yield {type:'finish',reason:terminal.reason};
     });
-    const root = realpathSync(process.env.CSBOT_WORKSPACE);
-    const allowedFiles = new Set((req.readPaths ?? []).map(path => realpathSync(path)));
+    const rootPath = realpathSync(process.env.CSBOT_WORKSPACE);
+    const root = normalizePathKey(rootPath);
+    const allowedFiles = new Set((req.readPaths ?? []).map(path => normalizePathKey(realpathSync(path))));
     // Reference images for generate_image are a stricter subset: only paths the
     // host authorized this turn (chat images, avatars, generated results).
-    const safeRealpath = p => { try { return realpathSync(p); } catch { return null; } };
+    const safeRealpath = p => { try { return normalizePathKey(realpathSync(p)); } catch { return null; } };
     const allowedImages = new Set((req.imageReadPaths ?? []).map(safeRealpath).filter(Boolean));
     const allow = new Set(['read', 'read_image', 'execute_python', 'memory_search', 'memory_save', 'memory_forget']);
     // A read-only mounted group memory snapshot must never be written back:
@@ -301,7 +311,7 @@ export function apply(ctx) {
             if(typeof rawPath!=='string'||!rawPath.trim())return 'Each item in image_paths must be a non-empty local file path.';
             if(/^https?:\/\//i.test(rawPath.trim()))return "image_paths accepts authorized local file paths, not URLs. For this group's QQ avatar, call csdata.call('member_avatar', uid='QQ号') via execute_python first; for a chat image, call csdata.image(id) first, then pass its full_path.";
             let resolved;
-            try {resolved=realpathSync(resolve(root,rawPath.trim()));}
+            try {resolved=normalizePathKey(realpathSync(resolve(rootPath,rawPath.trim())));}
             catch {return 'Reference image file is unavailable; an original image may have been evicted.';}
             if(!allowedImages.has(resolved))return 'Reference image path is outside the authorized readable images for this turn.';
             try {if(statSync(resolved).size>32*1024**2)return 'Reference image exceeds read limit.';}
@@ -318,7 +328,7 @@ export function apply(ctx) {
         if(exec.name==='read_image' && /^https?:\/\//i.test(String(exec.arguments.file_path ?? '')))
           return "read_image accepts an authorized local file path, not a URL. For this group's QQ avatar, call csdata.call('member_avatar', uid='QQ号') via execute_python, then read its full_path.";
         try {
-          const path = realpathSync(resolve(root, exec.arguments.file_path));
+          const path = normalizePathKey(realpathSync(resolve(rootPath, exec.arguments.file_path)));
           if (!(path === root || path.startsWith(root + sep) || allowedFiles.has(path))) return 'Path is outside the authorized read-only workspace.';
           if (statSync(path).size > 32*1024**2) return 'File exceeds read limit.';
         } catch {return 'File is unavailable; an original image may have been evicted. Check its current status.';}
@@ -332,7 +342,7 @@ export function apply(ctx) {
       async execute(args, exec) {
         const reply = await rpc('execute_python',{code:args.code});
         for (const path of reply.readPaths ?? []) {
-          try {allowedFiles.add(realpathSync(path));} catch {}
+          try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
         }
         for (const path of reply.imageReadPaths ?? []) {
           const resolved=safeRealpath(path);
@@ -356,7 +366,7 @@ export function apply(ctx) {
       async execute(args) {
         const reply = await rpc('generate_image',{...args});
         for (const path of reply.readPaths ?? []) {
-          try {allowedFiles.add(realpathSync(path));} catch {}
+          try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
         }
         for (const path of reply.imageReadPaths ?? []) {
           const resolved=safeRealpath(path);
@@ -405,7 +415,7 @@ export function apply(ctx) {
     const exists = await ctx.sessionPersistence.stat(req.sessionId);
     const handle = exists
       ? await ctx.agents.resume({resumeSessionId:req.sessionId,agentOptions:options,setup})
-      : await ctx.agents.create({sessionId:req.sessionId,meta:{cwd:root},agentOptions:options,setup});
+      : await ctx.agents.create({sessionId:req.sessionId,meta:{cwd:rootPath},agentOptions:options,setup});
     liveAgent=handle.agent;accepting=true;
     memoryExec={agent:handle.agent,signal:new AbortController().signal};
     beforeMemory=handle.agent.session.snapshotEvents().length;

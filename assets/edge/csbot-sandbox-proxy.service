@@ -1,0 +1,53 @@
+[Unit]
+# CSBot remote Docker sandbox proxy (cgserver). Tailnet-only JSON-lines broker
+# that runs untrusted agent scripts in disposable, network-less containers on
+# this Docker host and relays their `csdata` calls back to the bot host.
+Description=CSBot remote Docker sandbox proxy
+Documentation=https://github.com/juruocjl/csbot
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/csbot
+# Bind only the host's Tailnet IPv4 (never 0.0.0.0 / [::]). The process also
+# refuses non-loopback/non-Tailnet peers by itself; keep this explicit for audits.
+Environment=CS_SANDBOX_PROXY_HOST=100.101.30.74
+Environment=CS_SANDBOX_PROXY_PORT=18012
+# Secrets only: CS_SANDBOX_PROXY_TOKEN (or CS_SANDBOX_PROXY_TOKEN_FILE).
+# Install the file root-owned 0600 (or ubuntu-readable 0600) and never commit
+# it. The token is never logged.
+EnvironmentFile=/etc/csbot/sandbox-proxy.env
+# Docker CLI access to the local daemon without running as root.
+SupplementaryGroups=docker
+# Mirrors assets/edge/csbot-ts-proxy.service: the venv interpreter is used so
+# the unit works with the repo-local Python 3.11+ installation.
+ExecStart=/home/ubuntu/csbot/.venv/bin/python /home/ubuntu/csbot/scripts/sandbox_proxy.py --host ${CS_SANDBOX_PROXY_HOST} --port ${CS_SANDBOX_PROXY_PORT}
+Restart=on-failure
+RestartSec=5
+# Exit code 2 means unsafe/invalid configuration (e.g. missing token); restarting
+# cannot fix that, so surface it instead of looping.
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+# Keep PrivateTmp disabled: the Docker daemon resolves bind-mount source paths
+# in the host mount namespace, so a private /tmp would hide the broker/source
+# directories from the containers this service starts.
+PrivateTmp=false
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=128M
+LimitNOFILE=8192
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

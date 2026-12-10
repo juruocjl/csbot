@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import hashlib
-import fcntl
 import os
 import re
 import sqlite3
@@ -12,6 +11,16 @@ import time
 import uuid
 from datetime import date as _date
 from pathlib import Path
+
+try:  # POSIX advisory locking; absent on Windows.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:  # Windows byte-range locking on the same lock file.
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 
 # Sources of truth for ``member_birthdays``. ``unknown`` means the QQ profile was
@@ -47,14 +56,55 @@ _USAGE_TEXT = {'run_id', 'channel', 'group_id', 'provider', 'model', 'scene', 's
 _USAGE_COST = {'cost_usd', 'nocache_cost_usd'}
 
 
+def _lock_exclusive(handle) -> None:
+    """Take a non-blocking exclusive lock on ``handle``.
+
+    POSIX keeps the historical ``flock`` call.  Windows has no ``flock``; the
+    lock file is instead locked with ``msvcrt.locking`` over its first byte, so
+    exactly one backend process owns the state directory on either platform.
+    Raises ``OSError`` when another process already holds the lock.
+    """
+    if os.name == 'nt':
+        if msvcrt is None:  # pragma: no cover - no supported locking primitive
+            raise OSError('no file locking primitive available on this platform')
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() < 1:  # msvcrt locks a byte range, so the file cannot be empty
+            handle.write(b'\0')
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+    if fcntl is None:  # pragma: no cover - no supported locking primitive
+        raise OSError('no file locking primitive available on this platform')
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(handle) -> None:
+    """Best-effort release of the lock taken by :func:`_lock_exclusive`."""
+    if handle is None or getattr(handle, 'closed', False):
+        return
+    try:
+        if os.name == 'nt':
+            if msvcrt is None:  # pragma: no cover - no supported locking primitive
+                return
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    except (OSError, AttributeError):
+        # The handle is about to be closed; a failed unlock cannot leak the lock.
+        pass
+
+
 class StateStore:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, 0o700)
-        self.owner = open(path.with_suffix('.lock'), 'a')
+        self._closed = False
+        self.owner = open(path.with_suffix('.lock'), 'a+b')
         try:
-            fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            _lock_exclusive(self.owner)
+        except OSError:
             self.owner.close()
             raise RuntimeError('AI state is already owned by another backend process') from None
         self.lock = threading.RLock()
@@ -169,8 +219,22 @@ class StateStore:
             return cur.rowcount
 
     def close(self):
-        self.db.close()
-        self.owner.close()
+        """Close the SQLite connection and release the state lock (idempotent)."""
+        if getattr(self, '_closed', False):
+            return
+        self._closed = True
+        db = getattr(self, 'db', None)
+        try:
+            if db is not None:
+                db.close()
+        finally:
+            owner = getattr(self, 'owner', None)
+            _unlock(owner)
+            try:
+                if owner is not None:
+                    owner.close()
+            except OSError:
+                pass
 
     def rows(self, sql: str, args=()) -> list[dict]:
         with self.lock:

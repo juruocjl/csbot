@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -38,6 +39,41 @@ RUNTIME = Path(__file__).resolve().parent
 LIVE_SLOTS = asyncio.Semaphore(1)
 ACTIVE = {}
 logger = logging.getLogger(__name__)
+
+# Windows needs these to start node/Chromium correctly; nothing else from the
+# bot's environment is inherited (no DB, SSH, proxy or provider secrets).
+_WINDOWS_CHILD_ENV = ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP',
+                      'APPDATA', 'LOCALAPPDATA', 'PATHEXT')
+
+
+def _resolve_dsh_command():
+    """Return the argv prefix that starts the DSH CLI.
+
+    Windows cannot execute the npm ``.bin/dsh`` shim (it is a shell script and
+    raises ``OSError: [WinError 193]``); running ``bin.js`` through node also
+    avoids the ``.cmd`` console flash.  The npm shim stays the fallback.
+    """
+    bin_js = RUNTIME / 'dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'
+    node_exe = shutil.which('node')
+    if node_exe and bin_js.is_file():
+        return [node_exe, str(bin_js)]
+    executable = RUNTIME / 'dsh/node_modules/.bin/dsh'
+    if executable.is_file():
+        return [str(executable)]
+    raise ValueError('DSH runtime not installed; run deployment preflight')
+
+
+def _child_env(root):
+    """Minimal child environment; sensitive host variables are never inherited."""
+    env = {'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'), 'HOME': str(root)}
+    if os.name == 'nt':
+        for name in _WINDOWS_CHILD_ENV:
+            value = os.environ.get(name)
+            if value:
+                env[name] = value
+        # Node and pyppeteer resolve the user profile instead of HOME on Windows.
+        env['USERPROFILE'] = str(root)
+    return env
 
 
 async def steer_run(run_id,text):
@@ -757,9 +793,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 # In daemon mode the read-only borrow is served by Mneme's own
                 # `workspace_scope` filter instead of a per-turn database copy.
                 _snapshot_memory_dir(Path(memory_source_dir), root/"memory")
-            executable=RUNTIME/"dsh/node_modules/.bin/dsh"
-            if not executable.is_file():
-                raise ValueError("DSH runtime not installed; run deployment preflight")
+            executable=_resolve_dsh_command()
             # No bot, database, SSH, proxy, or unrelated provider secrets inherited.
             if fallback_active:
                 context_window=str(fallback_route["context_window"])
@@ -780,14 +814,14 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     "你没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过图片或已经生成图片。"
                     "机器人数据截图可改用 csdata.image(id) 读取文本 metadata；统计图表仍可用 execute_python + matplotlib；"
                     "本轮不要调用 generate_image 或 read_image。\n")
-            env={"PATH":os.environ.get("PATH","/usr/local/bin:/usr/bin:/bin"),"HOME":str(root),
-                 "DSH_HOME":str(root/"harness"),
+            env=_child_env(root)
+            env.update({"DSH_HOME":str(root/"harness"),
                  "DSH_CONTEXT_WINDOW":context_window,
                  "DSH_SYSTEM_PROMPT":system_prompt,"CSBOT_MODEL":effective_model,
                  "CSBOT_MEMORY_DIR":str(root/"memory"),"CSBOT_WORKSPACE":str(workspace),
                  "CSBOT_BRIDGE":str(RUNTIME/"dsh/bridge.mjs"),"CSBOT_REMEMBER":"1" if remember else "0",
                  "CSBOT_VISION":"1" if vision else "0","CSBOT_THINKING":"1" if thinking else "0",
-                 "NODE_OPTIONS":"--max-old-space-size=256"}
+                 "NODE_OPTIONS":"--max-old-space-size=256"})
             if read_only_memory:
                 # Read-only group memory snapshot: retrieval only, never distill.
                 env["CSBOT_MEMORY_READONLY"]="1"
@@ -1003,10 +1037,11 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     for path in artifacts.iterdir():
                         if path.is_file() and not path.is_symlink(): path.unlink()
                 if on_started:await on_started()
-                process=await asyncio.create_subprocess_exec(str(executable),"--profile","sdk-minimal",
+                process=await asyncio.create_subprocess_exec(*executable,"--profile","sdk-minimal",
                     "--patch",str(profile),cwd=workspace,env=env,
                     stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,
-                    limit=2*1024**2)
+                    limit=2*1024**2,
+                    **({"creationflags":getattr(subprocess,"CREATE_NO_WINDOW",0)} if os.name=="nt" else {}))
                 # Drain diagnostics without copying user chat or credentials into logs.
                 error_tail=bytearray()
                 async def drain_errors():

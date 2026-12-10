@@ -37,8 +37,14 @@ class BoundaryChecks(unittest.TestCase):
     def test_game_scope_and_authorizer(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"game.sqlite3"
-            with sqlite3.connect(path) as db:
+            # Windows keeps the file locked until the connection is closed, so a
+            # `with sqlite3.connect(...)` block (transaction only) is not enough.
+            db=sqlite3.connect(path)
+            try:
                 db.executescript("CREATE TABLE friend_game_history(id INTEGER,user_id TEXT,game_id TEXT,changed_at TEXT);CREATE TABLE game_name_map(game_id TEXT,game_name TEXT,icon_url TEXT,updated_at TEXT);INSERT INTO friend_game_history VALUES(1,'one','730','2026-01-01T00:00:00Z'),(2,'other','','2026-01-02T00:00:00Z');")
+                db.commit()
+            finally:
+                db.close()
             broker=DataBroker(None,"123",path)
             result=broker._game(compile_query("SELECT * FROM game_history",{},"123","game",("one",)))
             self.assertEqual([row["user_id"] for row in result["rows"]],["one"])

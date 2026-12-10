@@ -343,4 +343,15 @@ def source_snapshot(repo=REPO):
             written.append(path)
         for path in written:
             path.chmod(0o444)
-        yield SourceSnapshot(root, tuple(str(path) for path in written), guide_text)
+        try:
+            yield SourceSnapshot(root, tuple(str(path) for path in written), guide_text)
+        finally:
+            if os.name == 'nt':
+                # Windows keeps 0o444 as the read-only attribute; clear it before
+                # TemporaryDirectory tries to remove the tree so cleanup can
+                # never be the thing that fails a turn.
+                for path in written:
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass

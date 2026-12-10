@@ -70,10 +70,31 @@ def output(val, format):
 
 
 
+def _database_pool_options() -> dict:
+    """Optional QueuePool sizing for low-memory hosts (defaults unchanged).
+
+    Only ``CS_DB_POOL_SIZE`` (>= 1) and ``CS_DB_MAX_OVERFLOW`` (>= 0) are read;
+    when unset or invalid SQLAlchemy keeps its own defaults.
+    """
+    options = {}
+    for name, minimum in (("CS_DB_POOL_SIZE", 1), ("CS_DB_MAX_OVERFLOW", 0)):
+        raw = os.getenv(name)
+        if raw is None:
+            continue
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if value >= minimum:
+            options["pool_size" if name == "CS_DB_POOL_SIZE" else "max_overflow"] = value
+    return options
+
+
 engine = create_async_engine(
     config.cs_database,
     pool_pre_ping=True,
     pool_recycle=3600,
+    **_database_pool_options(),
 )
 async_session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -144,8 +165,12 @@ def get_session() -> aiohttp.ClientSession:
 
 
 def path_to_file_url(path: str | Path) -> str:
-    absolute_path = os.path.abspath(str(path))
-    return 'file://' + absolute_path
+    """Return a canonical ``file://`` URI for a local path.
+
+    On Windows the old string concatenation produced ``file://C:\\...`` which no
+    browser accepts; ``Path.as_uri()`` yields ``file:///C:/...``.
+    """
+    return Path(path).resolve().as_uri()
 
 
 # 完美/CDN 头像对无 Referer、无 UA 的请求会返回 403 HTML，导致 Pillow 无法识别。

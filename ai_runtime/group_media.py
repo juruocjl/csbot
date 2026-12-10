@@ -628,6 +628,11 @@ class GroupMedia:
         saved_name = _safe_saved_name(str(meta.get("file_name") or ""))
         path = directory / saved_name
         path.write_bytes(content)
+        # POSIX chmod 0444 is part of the sandbox contract (the per-turn files
+        # directory is mounted read-only).  Windows maps it to the read-only
+        # attribute, which is still what the delivery checks expect; Python's
+        # TemporaryDirectory resets that attribute while cleaning up, so the
+        # per-turn directory is still removed without a PermissionError.
         try:
             os.chmod(path, 0o444)
         except OSError:

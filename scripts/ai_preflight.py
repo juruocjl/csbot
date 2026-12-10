@@ -13,10 +13,48 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 
 
-def cleanup():
+def cleanup(args=None):
+    url, token = _proxy_settings(_preflight_values(args))
+    if url:
+        from ai_runtime.sandbox import cleanup_remote_sandboxes
+        count = asyncio.run(cleanup_remote_sandboxes(url, token or None))
+        print(f'Cleaned {count} abandoned CSBot script containers (remote proxy)')
+        return
     ids=subprocess.check_output(['docker','ps','-aq','--filter','label=csbot.ai.sandbox=true'],text=True,timeout=10).split()
     if ids: subprocess.run(['docker','rm','-f',*ids],check=True,timeout=20,stdout=subprocess.DEVNULL)
     print(f'Cleaned {len(ids)} abandoned CSBot script containers')
+
+
+def _preflight_values(args=None):
+    """Merge optional --env files with the process environment (values are never printed)."""
+    from dotenv import dotenv_values
+    values={}
+    for path in getattr(args, 'env', None) or []:
+        if path.is_file():
+            values.update({key.upper():value for key,value in dotenv_values(path).items() if value is not None})
+    values.update(os.environ)
+    return values
+
+
+def _proxy_settings(values):
+    """Return (url, token) for the remote sandbox proxy; both empty when unconfigured."""
+    url = str(values.get('CS_AI_SANDBOX_PROXY_URL') or '').strip()
+    token = _secret(values, 'CS_AI_SANDBOX_PROXY_TOKEN', 'CS_AI_SANDBOX_PROXY_TOKEN_FILE')
+    return url, token
+
+
+def _secret(values, name, file_name):
+    """Read a local secret value or its 0600 file; it is never printed or logged."""
+    value = str(values.get(name) or '').strip()
+    if value:
+        return value
+    path = str(values.get(file_name) or '').strip()
+    if not path:
+        return ''
+    try:
+        return Path(path).read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
 
 
 def _daemon_token(values):
@@ -90,11 +128,20 @@ async def check(args):
     if str(values.get('CS_AI_DSH_MODE', 'subprocess')).strip().lower() == 'daemon':
         check_dsh_daemon(values)
         print('PASS: resident DSH daemon health endpoint is ok')
-    subprocess.run(['docker','image','inspect','csbot-ai-python:1','--format','{{.Id}}'],check=True,capture_output=True,timeout=10)
-    from ai_runtime.sandbox import ScriptSandbox
+    from ai_runtime.sandbox import ScriptSandbox, probe_remote_sandbox
+    proxy_url, proxy_token = _proxy_settings(values)
     async def deny(_): raise ValueError('preflight has no script data access')
+    if proxy_url:
+        # The Docker image lives on the remote Linux host; inspect it there and
+        # skip the local `docker image inspect` entirely.
+        health = await probe_remote_sandbox(proxy_url, proxy_token or None)
+        print(f'PASS: remote sandbox proxy reachable (image {health.get("image")})')
+    else:
+        subprocess.run(['docker','image','inspect','csbot-ai-python:1','--format','{{.Id}}'],check=True,capture_output=True,timeout=10)
     with tempfile.TemporaryDirectory(prefix='csbot-preflight-') as tmp:
-        result=await ScriptSandbox(deny,Path(tmp)).run('import numpy, matplotlib, PIL; print("ready")')
+        sandbox = ScriptSandbox(deny, Path(tmp), proxy_url=proxy_url,
+                                proxy_token=(proxy_token or None) if proxy_url else None)
+        result=await sandbox.run('import numpy, matplotlib, PIL; print("ready")')
         if result['exit_code'] or 'ready' not in result['output']: raise ValueError('sandbox execution failed')
     print('PASS: service identity can run the restricted script image')
     from sqlalchemy.ext.asyncio import create_async_engine,async_sessionmaker
@@ -136,7 +183,7 @@ def main():
     parser.add_argument('--cleanup-sandboxes',action='store_true',help='Only with backend stopped; removes containers carrying our exact label')
     args=parser.parse_args()
     try:
-        if args.cleanup_sandboxes: cleanup()
+        if args.cleanup_sandboxes: cleanup(args)
         else: asyncio.run(check(args))
     except Exception as exc:
         # Driver exceptions may contain DSNs/SQL. Deliberately print only type,

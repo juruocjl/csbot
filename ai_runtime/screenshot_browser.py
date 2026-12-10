@@ -12,9 +12,11 @@ plugins that render pages and exercised directly by offline unit tests.
 """
 
 import asyncio
+import inspect
 import logging
 import os
 
+from pyppeteer import connect as default_connect
 from pyppeteer import launch as default_launch
 from pyppeteer.errors import BrowserError, NetworkError, PageError
 
@@ -24,6 +26,14 @@ except Exception:  # pragma: no cover - dependency is always installed
     _WebSocketClosed = ()
 
 LAUNCH_ARGS = ['--no-sandbox']
+# Extra flags for a locally launched Windows Chromium/Edge: no extensions, no
+# background traffic, no audio and no GPU keeps a low-memory host responsive.
+WINDOWS_LAUNCH_ARGS = [
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--mute-audio',
+    '--disable-gpu',
+]
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_MAX_USES = 200
 CLOSE_TIMEOUT = 10.0
@@ -60,6 +70,45 @@ def reuse_enabled():
     """Whether the resident-browser mode is on (default: on)."""
     raw = str(os.getenv('CS_SCREENSHOT_REUSE_BROWSER', '1')).strip().lower()
     return raw not in {'0', 'false', 'no', 'off'}
+
+
+def cdp_url():
+    """Optional already-running browser endpoint, e.g. ``http://127.0.0.1:9222``."""
+    return str(os.getenv('CS_SCREENSHOT_CDP_URL', '') or '').strip()
+
+
+def cdp_fallback_enabled():
+    """Whether an unreachable CDP endpoint may fall back to a local browser."""
+    raw = str(os.getenv('CS_SCREENSHOT_CDP_FALLBACK', '1')).strip().lower()
+    return raw not in {'0', 'false', 'no', 'off'}
+
+
+def idle_ttl_seconds():
+    """Idle seconds before the shared browser is released (``0`` disables it)."""
+    raw = os.getenv('CS_SCREENSHOT_IDLE_TTL_SECONDS')
+    if raw is None:
+        return 0.0
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def launch_args(platform=None):
+    """Chromium args for a locally launched browser (platform aware).
+
+    ``CS_SCREENSHOT_LAUNCH_ARGS`` overrides the whole list (space separated).
+    """
+    override = os.getenv('CS_SCREENSHOT_LAUNCH_ARGS')
+    if override is not None:
+        items = [item for item in str(override).split() if item]
+        return items or list(LAUNCH_ARGS)
+    platform = os.name if platform is None else platform
+    args = list(LAUNCH_ARGS)
+    if platform == 'nt':
+        args.extend(WINDOWS_LAUNCH_ARGS)
+    return args
 
 
 _DISCONNECT_MARKERS = (
@@ -135,6 +184,36 @@ async def _shutdown_browser(browser, log):
         raise asyncio.CancelledError
 
 
+async def disconnect_browser(browser, log):
+    """Drop our DevTools connection, never the borrowed browser process.
+
+    A browser reached through ``CS_SCREENSHOT_CDP_URL`` belongs to the user's
+    desktop (Edge/Chrome stays open); closing it or killing its process would
+    take the user's windows down with it.
+    """
+    if browser is None:
+        return
+    disconnect = getattr(browser, 'disconnect', None)
+    if disconnect is None:
+        return
+    try:
+        result = disconnect()
+        if inspect.isawaitable(result):
+            await asyncio.wait_for(result, timeout=CLOSE_TIMEOUT)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.debug(f'failed to disconnect borrowed screenshot browser: {exc!r}')
+
+
+async def _release_browser(browser, log, external=False):
+    """Release a shared browser: borrowed ones are only disconnected."""
+    if external:
+        await disconnect_browser(browser, log)
+    else:
+        await _shutdown_browser(browser, log)
+
+
 async def _close_quietly(target, log):
     """Close a page or context without masking the capture's own error."""
     if target is None:
@@ -152,8 +231,10 @@ async def _close_quietly(target, log):
 class ScreenshotBrowserPool:
     """Lazily launched, reused Chromium with isolated per-capture contexts."""
 
-    def __init__(self, launcher=None):
+    def __init__(self, launcher=None, connector=None):
         self._launch = launcher or default_launch
+        self._connect = connector or default_connect
+        self._custom_launcher = launcher is not None
         self.logger = logger
         self._browser = None
         self._lock = asyncio.Lock()
@@ -162,6 +243,9 @@ class ScreenshotBrowserPool:
         self._uses = 0
         self._active = 0
         self._stale = False
+        # Borrowed CDP browser: never closed or killed, only disconnected.
+        self._external = False
+        self._idle_task = None
 
     async def run(self, render):
         """Run ``await render(page)`` in a private context and return its result."""
@@ -173,12 +257,14 @@ class ScreenshotBrowserPool:
 
     async def aclose(self):
         """Close the shared browser; safe to call repeatedly."""
+        await self._stop_idle_recycle()
         async with self._lock:
             browser, self._browser = self._browser, None
+            external, self._external = self._external, False
             self._uses = 0
             self._stale = False
         if browser is not None:
-            await _shutdown_browser(browser, self.logger)
+            await _release_browser(browser, self.logger, external)
 
     async def close(self):
         await self.aclose()
@@ -190,7 +276,33 @@ class ScreenshotBrowserPool:
         return self._semaphore
 
     async def _launch_browser(self):
-        return await self._launch(**dict(LAUNCH_OPTIONS, args=list(LAUNCH_ARGS)))
+        # An injected launcher keeps full control of its own flags; the real
+        # pyppeteer launch also gets the cheap Windows defaults.
+        args = list(LAUNCH_ARGS) if self._custom_launcher else launch_args()
+        return await self._launch(**dict(LAUNCH_OPTIONS, args=args))
+
+    async def _launch_shared(self):
+        """Reuse a configured CDP browser when possible, else launch locally."""
+        url = cdp_url()
+        if url:
+            try:
+                browser = await self._connect(browserURL=url)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not cdp_fallback_enabled():
+                    raise
+                self.logger.warning(
+                    'configured screenshot CDP browser is unreachable; '
+                    f'falling back to a local browser: {exc!r}')
+            else:
+                self._external = True
+                self._uses = 0
+                self._stale = False
+                self.logger.info('screenshot browser borrowed over CDP')
+                return browser
+        self._external = False
+        return await self._launch_browser()
 
     async def _run_cold(self, render):
         """Previous behaviour: one Chromium per capture, closed afterwards."""
@@ -209,6 +321,7 @@ class ScreenshotBrowserPool:
             counted = False
             result = None
             error = None
+            self._cancel_idle_recycle()
             try:
                 browser = await self._acquire()
                 self._active += 1
@@ -247,24 +360,25 @@ class ScreenshotBrowserPool:
                 elif self._stale and self._active == 0:
                     await self._discard_locked()
             if self._browser is None:
-                self._browser = await self._launch_browser()
-                self._uses = 0
-                self._stale = False
+                self._browser = await self._launch_shared()
             return self._browser
 
     async def _discard(self, browser):
         async with self._lock:
+            external = self._external
             if self._browser is browser:
                 self._browser = None
+                self._external = False
                 self._uses = 0
                 self._stale = False
-        await _shutdown_browser(browser, self.logger)
+        await _release_browser(browser, self.logger, external)
 
     async def _discard_locked(self):
         browser, self._browser = self._browser, None
+        external, self._external = self._external, False
         self._uses = 0
         self._stale = False
-        await _shutdown_browser(browser, self.logger)
+        await _release_browser(browser, self.logger, external)
 
     async def _account_success(self):
         self._uses += 1
@@ -273,14 +387,61 @@ class ScreenshotBrowserPool:
 
     async def _recycle_if_idle(self):
         browser = None
+        external = False
         async with self._lock:
             if self._browser is not None and self._stale and self._active == 0:
                 browser, self._browser = self._browser, None
+                external, self._external = self._external, False
                 self._uses = 0
                 self._stale = False
+            idle = self._browser is not None and self._active == 0
         if browser is not None:
             self.logger.info('recycling long-lived screenshot browser after use limit')
-            await _shutdown_browser(browser, self.logger)
+            await _release_browser(browser, self.logger, external)
+        if idle:
+            self._schedule_idle_recycle()
+
+    def _cancel_idle_recycle(self):
+        task, self._idle_task = self._idle_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _stop_idle_recycle(self):
+        task, self._idle_task = self._idle_task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # pragma: no cover - recycle already logged its error
+            pass
+
+    def _schedule_idle_recycle(self):
+        """Release the shared browser once it has been idle for the TTL."""
+        ttl = idle_ttl_seconds()
+        if ttl <= 0:
+            return
+        self._cancel_idle_recycle()
+        self._idle_task = asyncio.get_running_loop().create_task(self._idle_recycle(ttl))
+
+    async def _idle_recycle(self, ttl):
+        try:
+            await asyncio.sleep(ttl)
+        except asyncio.CancelledError:
+            raise
+        browser = None
+        external = False
+        async with self._lock:
+            if self._browser is None or self._active > 0:
+                return
+            browser, self._browser = self._browser, None
+            external, self._external = self._external, False
+            self._uses = 0
+            self._stale = False
+        self.logger.info(f'releasing screenshot browser after {ttl:g}s idle')
+        await _release_browser(browser, self.logger, external)
 
 
 screenshot_browser = ScreenshotBrowserPool()
