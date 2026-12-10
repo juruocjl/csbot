@@ -1,6 +1,6 @@
 """DSH process supervisor. One durable scope, one live process at a time."""
 import asyncio
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import hashlib
 import hmac
 import inspect
@@ -74,6 +74,96 @@ def _child_env(root):
         # Node and pyppeteer resolve the user profile instead of HOME on Windows.
         env['USERPROFILE'] = str(root)
     return env
+
+
+_SECRET_PATTERN = re.compile(
+    r"(?i)(sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._~+/=-]{8,}"
+    r"|(?:api[_-]?key|access[_-]?token|token|secret|password)\s*[=:]\s*\S+"
+    r"|https?://[^/\s:@]+:[^/\s@]+@)")
+
+
+def sanitize_error_summary(exc, limit=300):
+    """One-line, credential-free failure summary for logs and the run record."""
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    return _SECRET_PATTERN.sub("[REDACTED]", text)[:limit]
+
+
+def _is_link(path):
+    """True for a symlink or Windows junction (DRIVE-relative or mount point)."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(info, "st_reparse_tag", 0) or (getattr(info, "st_file_attributes", 0) & 0x400))
+
+
+def _is_plain_entry(path):
+    """True when a shared fallback entry is a plain copy DSH cannot heal over."""
+    if not os.path.lexists(path):
+        return False  # absent entries are created by the healer
+    if _is_link(path):
+        return False  # symlink/junction: exactly what dsh-app-boot maintains
+    if not os.path.isdir(path):
+        return True  # a stray file blocks the healer too
+    try:
+        record = json.loads((path / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not ((record.get("dsh") or {}).get("moduleFallback") or {}).get("targets")
+
+
+def _fallback_entries(modules):
+    for entry in modules.iterdir():
+        # `@scope` is a real directory holding one junction/symlink per package;
+        # anything else (including a junction) is a package entry itself.
+        if entry.name.startswith("@") and entry.is_dir() and not _is_link(entry):
+            yield from entry.iterdir()
+        else:
+            yield entry
+
+
+def repair_profile_cache(home):
+    """Move a Linux→Windows-degraded DSH profile cache aside so DSH can rebuild it.
+
+    Copying the service tree from Linux turned the pnpm symlinks under
+    ``<DSH_HOME>/profiles/node_modules`` into ordinary directories.  The
+    ``dsh-app-boot`` module-fallback healer only accepts a symlink/junction or
+    its own packaged proxy record there, and otherwise aborts the whole launch
+    with ``exists and is not a symlink or dsh-managed module proxy`` — the
+    process then exits before ``ready`` and every turn ends as a bare
+    ``RuntimeError`` after ~2s.  That tree is a disposable cache (junction
+    targets plus generated package.json/cordis.yml), so quarantine it once and
+    let DSH recreate it.  Returns a short note when it acted.
+    """
+    modules = Path(home) / "profiles" / "node_modules"
+    if not modules.is_dir():
+        return ""
+    try:
+        entries = list(_fallback_entries(modules))
+    except OSError:
+        return ""
+    if not entries:
+        return ""
+    damaged = [entry for entry in entries if _is_plain_entry(entry)]
+    if not damaged:
+        return ""
+    # Only act on the migration signature: the anchor package the healer always
+    # validates is broken, or the whole tree was dereferenced.  A stray leftover
+    # directory next to healthy junctions must not trigger a rebuild per turn.
+    if not _is_plain_entry(modules / "@deepseek-ai" / "dsh") and len(damaged) != len(entries):
+        return ""
+    profiles = modules.parent
+    target = profiles.parent / "profiles.incompatible"
+    try:
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        if target.exists():
+            target = profiles.parent / f"profiles.incompatible-{uuid4().hex[:6]}"
+        profiles.rename(target)
+    except OSError:
+        return ""
+    return (f"{len(damaged)}/{len(entries)} package entries were plain directories "
+            f"(not junctions); cache moved to {target.name}")
 
 
 async def steer_run(run_id,text):
@@ -1052,6 +1142,17 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             profile=root/("memory-import-profile.json" if memory_only else "profile.json")
             profile.write_text(json.dumps(render_profile(env)))
             async with LIVE_SLOTS:
+                # The shared fallback cache is disposable but not self-healing after
+                # a Linux→Windows copy (real dirs instead of junctions): repair it
+                # under the one-process slot, otherwise dsh-app-boot aborts before
+                # `ready` on every single turn.
+                try:
+                    repaired=repair_profile_cache(root/"harness")
+                except OSError as exc:
+                    logger.warning("DSH profile cache repair skipped: %s",type(exc).__name__)
+                else:
+                    if repaired:
+                        logger.warning("DSH profile cache was incompatible and has been rebuilt: %s",repaired)
                 if not memory_only and artifacts.is_dir():
                     for path in artifacts.iterdir():
                         if path.is_file() and not path.is_symlink(): path.unlink()
@@ -1147,7 +1248,24 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 raise RuntimeError(f"DSH execution failed: {detail}" if detail else "DSH execution failed")
                         await process.wait()
                         if process.returncode or not result:
-                            raise RuntimeError("DSH process exited without a durable result")
+                            # Without this the turn surfaced as a bare RuntimeError:
+                            # the crash text only ever reached `diagnostics`, which the
+                            # QQ path does not pass. Keep it sanitized and bounded.
+                            # The drain task must also have seen the pipe's EOF before
+                            # the crash text can be quoted; the process is gone here.
+                            with suppress(Exception):
+                                await asyncio.wait_for(errors,5)
+                            detail=_SECRET_PATTERN.sub(
+                                "[REDACTED]",
+                                " ".join(_redact(error_tail.decode(errors="replace")).split())[-800:],
+                            ) if error_tail else ""
+                            logger.error("DSH process exited without a durable result (run_id=%s, exit=%s): %s",
+                                         run_id or "-",process.returncode,detail or "no process output")
+                            if diagnostics:
+                                diagnostics({"error":detail or "no process output","run_id":run_id,
+                                             "session_id":"csbot-"+scope,"exit_code":process.returncode})
+                            raise RuntimeError("DSH process exited without a durable result"+
+                                               (f": {detail}" if detail else ""))
                         if result.get("reason",{}).get("kind")!="completed":
                             if diagnostics: diagnostics(_redact(result.get("reason", {})))
                             raise RuntimeError("DSH turn did not complete")

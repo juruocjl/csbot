@@ -1241,7 +1241,10 @@ async def ai_ask2(
     try:
         ai_text = await ai_ask_main(uid, sid, persona, text, chat_id=chat_id)
     except Exception as exc:
-        logger.error(f"AI request did not complete: {type(exc).__name__}")
+        # The record stays type-only (a provider error may echo request context),
+        # but the operator log needs the sanitized cause, not just `RuntimeError`.
+        from ai_runtime.runner import sanitize_error_summary
+        logger.error(f"AI request did not complete: {sanitize_error_summary(exc)}")
         if config.cs_ai_engine=='dsh':
             from ai_runtime.store import state_store
             from ai_runtime.events import publish

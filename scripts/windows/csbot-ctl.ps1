@@ -397,12 +397,23 @@ if ($Action -eq 'start') {
     $stderrLog = Join-Path $LogDir 'backend.err.log'
 
     $previousEnvironment = [Environment]::GetEnvironmentVariable('ENVIRONMENT', 'Process')
-    $restoredEnvironment = $null
+    $restoredEnvironment = @{}
     try {
         if ($null -ne $envValues -and $envValues.Count -gt 0) {
             $restoredEnvironment = Set-ChildEnvironment -Values $envValues
             Write-Host ("Injecting {0} environment variable(s) into the backend process." -f $envValues.Count)
         }
+        # The child's stdout/stderr are redirected to files. Windows then opens them
+        # with the legacy console code page (GBK here), and loguru's stderr sink dies
+        # with UnicodeEncodeError on CJK/emoji, which swallowed the real AI error
+        # lines. Force UTF-8 for the child only and restore our own environment below.
+        foreach ($utf8Name in @('PYTHONUTF8', 'PYTHONIOENCODING')) {
+            if (-not $restoredEnvironment.ContainsKey($utf8Name)) {
+                $restoredEnvironment[$utf8Name] = [Environment]::GetEnvironmentVariable($utf8Name, 'Process')
+            }
+        }
+        [Environment]::SetEnvironmentVariable('PYTHONUTF8', '1', 'Process')
+        [Environment]::SetEnvironmentVariable('PYTHONIOENCODING', 'utf-8', 'Process')
         # The explicit -Environment parameter wins over any ENVIRONMENT in a file.
         [Environment]::SetEnvironmentVariable('ENVIRONMENT', $Environment, 'Process')
         $pythonArguments = @('"' + $botScript + '"')
