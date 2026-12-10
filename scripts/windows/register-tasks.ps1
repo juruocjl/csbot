@@ -174,12 +174,14 @@ function New-CsbotTaskAction {
 }
 
 function New-CsbotTaskTrigger {
-    $logonTrigger = New-ScheduledTaskTrigger -AtLogOn
-    # Start five minutes from now, then every five minutes for 3650 days.
-    $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
+    # Non-admin accounts cannot register a machine-wide AtLogOn trigger without
+    # elevation; use a repeating 5-minute trigger with StartWhenAvailable (same
+    # pattern as CSBot-LLBot-Guard), which Task Scheduler runs immediately after
+    # logon and keeps watching every 5 minutes without UAC.
+    $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
         -RepetitionInterval (New-TimeSpan -Minutes 5) `
         -RepetitionDuration (New-TimeSpan -Days 3650)
-    return @($logonTrigger, $watchdogTrigger)
+    return @($watchdogTrigger)
 }
 
 $currentUserId = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
