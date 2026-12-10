@@ -36,6 +36,9 @@ NoNewPrivileges=true
 # in the host mount namespace, so a private /tmp would hide the broker/source
 # directories from the containers this service starts.
 PrivateTmp=false
+RuntimeDirectory=csbot-sandbox-proxy
+RuntimeDirectoryMode=0755
+Environment=TMPDIR=/run/csbot-sandbox-proxy
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=read-only
