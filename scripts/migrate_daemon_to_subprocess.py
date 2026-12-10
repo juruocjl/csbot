@@ -533,6 +533,14 @@ def _insert_scope_rows(
             if current is not None:
                 existing = {name: current[name] for name in fields}
                 if row_digest(existing, fields) == row_digest(row, fields):
+                    # Per-scope SQLite files are already physically isolated; clear any
+                    # explicit cross-host workspace_scope so Mneme strictScope never
+                    # hides rows when a resumed session carries an older host header.cwd.
+                    connection.execute(
+                        'UPDATE memories SET workspace_scope=NULL, workspace_scope_source=NULL '
+                        'WHERE id=? AND (workspace_scope IS NOT NULL OR workspace_scope_source IS NOT NULL)',
+                        (row.get('id'),),
+                    )
                     skipped += 1
                     continue
                 connection.execute('ROLLBACK')
@@ -542,8 +550,11 @@ def _insert_scope_rows(
                     details={'memory': {'inserted': inserted, 'skipped': skipped, 'conflict': 1}},
                 )
             values = {name: row.get(name) for name in names}
-            values['workspace_scope'] = workspace
-            values['workspace_scope_source'] = 'explicit'
+            # Each scope owns its own physical memory.db in subprocess mode;
+            # keep workspace_scope unset to match native per-scope rows and
+            # avoid strictScope filtering against resumed Linux header.cwd.
+            values['workspace_scope'] = None
+            values['workspace_scope_source'] = None
             ordered = list(values)
             connection.execute(
                 'INSERT INTO memories (' + ','.join(ordered) + ') VALUES ('
