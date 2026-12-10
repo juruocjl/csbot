@@ -666,18 +666,17 @@ def _session_decision(source: Path, destination: Path, overwrite: bool) -> str:
 SESSION_FILENAMES = ('session.v3.jsonl.zstd', 'session.v3.jsonl')
 
 
-def session_target(state_dir: Path, scope: str) -> Path:
+def session_target(state_dir: Path, scope: str, filename: str = 'session.v3.jsonl') -> Path:
     """The subprocess harness session path for one scope and its local workspace.
 
-    Subprocess mode uses ``--profile sdk-minimal`` whose persistence backend
-    defaults to ``compression: "none"`` (``session.v3.jsonl``), whereas the
-    resident web daemon writes zstd-compressed ``session.v3.jsonl.zstd``.
+    Preserves the source filename (``session.v3.jsonl.zstd`` for DSH 0.1.5
+    zstd default, or ``session.v3.jsonl`` for legacy uncompressed logs).
     """
     return (
         state_dir / 'scopes' / scope / 'harness' / 'sessions'
         / project_key(local_workspace(state_dir, scope))
         / encode_segment('csbot-' + scope)
-        / 'session.v3.jsonl'
+        / filename
     )
 
 
@@ -699,7 +698,7 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
             source = session_dir / filename
             if source.is_symlink() or not source.is_file():
                 continue
-            destination = session_target(state_dir, scope)
+            destination = session_target(state_dir, scope, filename)
             entries.append({
                 'scope': scope,
                 'prefix': scope_prefix(scope),
@@ -729,63 +728,25 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
     return sorted(by_destination.values(), key=lambda item: item['scope'])
 
 
-def _decompress_zstd(source: Path, destination: Path) -> None:
-    """Decompress a multi-frame ``.zstd`` session log via Node ``createZstdDecompress``."""
-    node = shutil.which('node')
-    if not node:
-        raise MigrationError('node executable is required to decompress .zstd session logs')
-    script = (
-        "const fs = require('node:fs'), zlib = require('node:zlib'), {pipeline} = require('node:stream/promises');"
-        "pipeline(fs.createReadStream(process.argv[1]), zlib.createZstdDecompress(), fs.createWriteStream(process.argv[2]))"
-        ".catch(e => { console.error(e.message || e); process.exit(1); });"
-    )
-    result = subprocess.run(
-        [node, '-e', script, str(source), str(destination)],
-        capture_output=True, text=True, timeout=120,
-    )
-    if result.returncode != 0:
-        raise MigrationError(f'failed to decompress {source.name}: {result.stderr.strip()[:200]}')
-
-
-def _rewrite_session_header_cwd(path: Path, target_cwd: str) -> None:
-    """Update the ``cwd`` field in the session JSONL header line to the local workspace."""
-    raw = path.read_bytes()
-    nl = raw.find(b'\n')
-    if nl <= 0:
-        return
-    try:
-        header = json.loads(raw[:nl].decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
-        return
-    if not isinstance(header, dict) or header.get('type') != 'session':
-        return
-    if header.get('cwd') == target_cwd:
-        return
-    header['cwd'] = target_cwd
-    new_first = json.dumps(header, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    path.write_bytes(new_first + raw[nl:])
-
-
 def _install_session(source: Path, destination: Path, *, target_cwd: str | None = None) -> None:
-    """Copy (or zstd-decompress) one session log atomically, preserving mtime and 0600 mode."""
+    """Copy one session log atomically, preserving its mtime and 0600 mode."""
+    del target_cwd
     descriptor, temporary_name = tempfile.mkstemp(
         prefix='.session-', suffix='.tmp', dir=str(destination.parent))
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        if source.name.endswith('.zstd'):
-            _decompress_zstd(source, temporary)
-        else:
-            shutil.copyfile(source, temporary)
-        if target_cwd:
-            _rewrite_session_header_cwd(temporary, target_cwd)
+        shutil.copyfile(source, temporary)
         shutil.copystat(source, temporary)
         _private(temporary)
         os.replace(temporary, destination)
         # Remove any stale opposite-compression sibling that would trigger DSH encodingMismatch.
-        stale_zstd = destination.with_name(destination.name + '.zstd')
-        if stale_zstd != destination and stale_zstd.is_file() and not stale_zstd.is_symlink():
-            stale_zstd.unlink(missing_ok=True)
+        for sibling_name in SESSION_FILENAMES:
+            if sibling_name == destination.name:
+                continue
+            sibling = destination.with_name(sibling_name)
+            if sibling.is_file() and not sibling.is_symlink():
+                sibling.unlink(missing_ok=True)
     except BaseException:
         try:
             temporary.unlink()
