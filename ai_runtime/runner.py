@@ -317,6 +317,8 @@ def render_profile(env):
                 "searchMaxQueries":2,"searchMaxResults":6,"searchTimeoutMs":45000,
                 "fetchTimeoutMs":18000,"fetchMaxOutputChars":300000}}
         ]})
+    if env.get("CSBOT_SESSION_COMPRESSION") == "zstd":
+        profile.append({"id": "sessions", "config": {"compression": "zstd"}})
     return profile
 
 
@@ -822,6 +824,16 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                  "CSBOT_BRIDGE":str(RUNTIME/"dsh/bridge.mjs"),"CSBOT_REMEMBER":"1" if remember else "0",
                  "CSBOT_VISION":"1" if vision else "0","CSBOT_THINKING":"1" if thinking else "0",
                  "NODE_OPTIONS":"--max-old-space-size=256"})
+            sessions_dir = root / "harness" / "sessions"
+            session_compression = os.getenv("CS_AI_SESSION_COMPRESSION", "").strip().lower()
+            if not session_compression and sessions_dir.is_dir():
+                try:
+                    if any(sessions_dir.rglob("*.jsonl.zstd")):
+                        session_compression = "zstd"
+                except OSError:
+                    pass
+            if session_compression == "zstd":
+                env["CSBOT_SESSION_COMPRESSION"] = "zstd"
             if read_only_memory:
                 # Read-only group memory snapshot: retrieval only, never distill.
                 env["CSBOT_MEMORY_READONLY"]="1"
