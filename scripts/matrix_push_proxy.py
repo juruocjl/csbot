@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
 """Minimal allowlist HTTP/CONNECT proxy for Matrix push traffic (stdlib only).
 
-Runs on the GCP host so `cgserver`'s Tuwunel push sync can reach the overseas
-push gateways over the encrypted Tailnet instead of a flaky airport node. It is
-deliberately not a general proxy: only whitelisted domains on port 443, and
-every resolved address is checked *after* DNS so a whitelisted name can never
-be rebound onto loopback, RFC1918, link-local, CGNAT metadata or ULA space.
+Runs on the local Windows host so `cgserver`'s Tuwunel push sync can reach the
+overseas push gateways through the local Clash instance instead of a flaky
+airport node. It is deliberately not a general proxy: only whitelisted domains
+on port 443, and every resolved address is checked *after* DNS so a whitelisted
+name can never be rebound onto loopback, RFC1918, link-local, CGNAT metadata or
+ULA space.
+
+With `--upstream-proxy` every allowlisted tunnel is handed to an HTTP proxy
+(for example http://127.0.0.1:7897) as a CONNECT request and relayed byte for
+byte; without it the proxy dials the target directly, exactly as before. The
+upstream hop skips the local post-DNS address gate because the proxy resolves
+the name itself and Clash fake-IP answers (198.18.0.0/15) are normal here; the
+hostname allowlist still bounds every tunnel.
 
 Logs contain only a timestamp, the client IP, the target host:port, the status
 code and the byte counts; request lines, headers, tokens and bodies are never
@@ -17,6 +25,7 @@ import argparse
 from dataclasses import dataclass
 import ipaddress
 import logging
+import os
 import select
 import socket
 import socketserver
@@ -34,6 +43,7 @@ DEFAULT_ALLOW_DOMAINS = (
 )
 DEFAULT_ALLOW_PORTS = frozenset({443})
 DEFAULT_ALLOW_CLIENT_CIDRS = ("127.0.0.0/8", "100.64.0.0/10", "::1")
+DEFAULT_UPSTREAM_PROXY_ENV = "CS_MATRIX_PUSH_UPSTREAM_PROXY"
 # Explicit SSRF denylist: loopback, RFC1918, link-local/metadata, CGNAT/Tailnet, ULA.
 FORBIDDEN_NETWORKS = tuple(ipaddress.ip_network(network) for network in (
     "127.0.0.0/8",
@@ -67,13 +77,41 @@ STATUS_TEXT = {
     403: "Forbidden",
     431: "Request Header Fields Too Large",
     502: "Bad Gateway",
+    504: "Gateway Timeout",
 }
 
 LOG = logging.getLogger("csbot.matrix_push_proxy")
 
 
+@dataclass(frozen=True)
+class UpstreamProxy:
+    """Operator-configured HTTP proxy that carries allowlisted tunnels."""
+
+    host: str
+    port: int
+
+    def endpoint(self) -> str:
+        return format_authority(self.host, self.port)
+
+
+class UpstreamProxyError(Exception):
+    """The upstream proxy refused the tunnel or could not be reached."""
+
+    def __init__(self, status: int, reason: str):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
 def normalize_host(host: str) -> str:
     return str(host or "").strip().strip("[]").rstrip(".").lower()
+
+
+def format_authority(host: str, port: int) -> str:
+    name = normalize_host(host)
+    if ":" in name:
+        return f"[{name}]:{port}"
+    return f"{name}:{port}"
 
 
 def domain_allowed(host: str, patterns) -> bool:
@@ -176,6 +214,38 @@ def parse_connect_target(authority: str) -> tuple[str, int]:
     return normalize_host(host), port
 
 
+def parse_upstream_proxy(value) -> UpstreamProxy | None:
+    """Parse `http://host:port` (scheme optional); empty means direct mode."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() != "http":
+        raise ValueError("upstream proxy must use http://")
+    if parsed.username or parsed.password:
+        raise ValueError("upstream proxy credentials are not supported")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError("upstream proxy must be a bare host:port")
+    host = normalize_host(parsed.hostname or "")
+    if not host:
+        raise ValueError("upstream proxy host is required")
+    try:
+        port = parsed.port or 80
+    except ValueError:
+        raise ValueError("invalid upstream proxy port") from None
+    return UpstreamProxy(host, port)
+
+
+def resolve_upstream_proxy(value=None, environ=None) -> UpstreamProxy | None:
+    """CLI value wins over the environment; both empty means direct mode."""
+    if value is None:
+        source = os.environ if environ is None else environ
+        value = source.get(DEFAULT_UPSTREAM_PROXY_ENV, "")
+    return parse_upstream_proxy(value)
+
+
 @dataclass(frozen=True)
 class HttpRequestTarget:
     method: str
@@ -235,13 +305,23 @@ def evaluate_target(
     allow_ports=DEFAULT_ALLOW_PORTS,
     resolver=None,
     extra_forbidden=None,
+    check_addresses: bool = True,
 ) -> TargetDecision:
-    """Domain/port allowlist plus post-DNS address validation (fail closed)."""
+    """Domain/port allowlist plus post-DNS address validation (fail closed).
+
+    ``check_addresses=False`` is used for the upstream-proxy hop only: the proxy
+    resolves the name itself, and a local check would reject Clash fake-IP
+    answers (198.18.0.0/15) for perfectly valid push hosts. The hostname
+    allowlist still prevents IP-literal and off-list targets, so the tunnel can
+    only ever be opened for an allowlisted domain on an allowlisted port.
+    """
     host = normalize_host(host)
     if not domain_allowed(host, allow_domains):
         return TargetDecision(403, host, port, (), "domain not allowed")
     if port not in allow_ports:
         return TargetDecision(403, host, port, (), "port not allowed")
+    if not check_addresses:
+        return TargetDecision(200, host, port, ())
     addresses = resolve_addresses(host, port, resolver=resolver)
     if not addresses:
         return TargetDecision(502, host, port, (), "dns resolution failed")
@@ -264,12 +344,12 @@ def handle_connect_target(authority: str, **kwargs) -> int:
     return evaluate_connect_target(authority, **kwargs).status
 
 
-def _open_target(decision: TargetDecision) -> socket.socket:
+def _open_target(decision: TargetDecision, timeout: float = CONNECT_TIMEOUT) -> socket.socket:
     last_error: OSError | None = None
     for address in decision.addresses:
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
-        sock.settimeout(CONNECT_TIMEOUT)
+        sock.settimeout(timeout)
         try:
             endpoint = (address, decision.port, 0, 0) if family == socket.AF_INET6 else (address, decision.port)
             sock.connect(endpoint)
@@ -280,13 +360,68 @@ def _open_target(decision: TargetDecision) -> socket.socket:
     raise OSError("unable to connect to the approved target") from last_error
 
 
-def _relay(client: socket.socket, upstream: socket.socket) -> tuple[int, int]:
+def _dial_upstream(proxy: UpstreamProxy, timeout: float = CONNECT_TIMEOUT) -> socket.socket:
+    try:
+        sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    except OSError as exc:
+        # Includes a connect timeout: the upstream is simply not reachable.
+        raise UpstreamProxyError(502, "upstream proxy unreachable") from exc
+    sock.settimeout(timeout)
+    return sock
+
+
+def _connect_via_upstream(
+    proxy: UpstreamProxy,
+    host: str,
+    port: int,
+    timeout: float = CONNECT_TIMEOUT,
+) -> tuple[socket.socket, bytes]:
+    """CONNECT through the upstream proxy; returns the socket and leftover bytes.
+
+    Any bytes the proxy sent right behind its own response headers already belong
+    to the tunnel and are returned to the caller instead of being dropped.
+    """
+    authority = format_authority(host, port)
+    sock = _dial_upstream(proxy, timeout)
+    try:
+        sock.sendall(
+            ("CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n").encode("latin-1")
+        )
+        buffer = b""
+        while b"\r\n\r\n" not in buffer:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise UpstreamProxyError(502, "upstream proxy closed the connection")
+            buffer += chunk
+            if len(buffer) > MAX_HEADER_BYTES:
+                raise UpstreamProxyError(502, "upstream proxy response too large")
+        head, _, leftover = buffer.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin-1").strip()
+        parts = status_line.split()
+        if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+            raise UpstreamProxyError(502, "upstream proxy sent an invalid response")
+        if int(parts[1]) != 200:
+            raise UpstreamProxyError(502, "upstream proxy refused the tunnel")
+        return sock, leftover
+    except socket.timeout as exc:
+        sock.close()
+        raise UpstreamProxyError(504, "upstream proxy response timeout") from exc
+    except OSError as exc:
+        sock.close()
+        raise UpstreamProxyError(502, "upstream proxy handshake failed") from exc
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _relay(client: socket.socket, upstream: socket.socket,
+           timeout: float = RELAY_TIMEOUT) -> tuple[int, int]:
     """Copy bytes both ways until EOF/timeout; return (sent, received)."""
     sent = received = 0
     peers = (client, upstream)
     try:
         while True:
-            readable, _, _ = select.select(peers, (), (), RELAY_TIMEOUT)
+            readable, _, _ = select.select(peers, (), (), timeout)
             if not readable:
                 break
             for source in readable:
@@ -366,8 +501,28 @@ class ProxyRequestHandler(socketserver.StreamRequestHandler):
             name, value = text.split(":", 1)
             headers.append((name.strip(), value.strip()))
 
+    def _drain_pending(self) -> None:
+        """Consume bytes the client already queued.
+
+        Closing a socket that still holds unread request bytes makes Windows emit
+        a TCP reset, which can discard the status line we just wrote. The client
+        CIDR gate rejects before the request is parsed, so drain first.
+        """
+        total = 0
+        try:
+            while total < MAX_HEADER_BYTES:
+                if not select.select([self.connection], (), (), 0.1)[0]:
+                    break
+                chunk = self.connection.recv(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+        except OSError:
+            pass
+
     def _serve(self, client_ip: str):
         if not client_allowed(client_ip, self.server.allow_client_cidrs):
+            self._drain_pending()
             self._write_status(403)
             return 403, "-", 0, 0, 0
         line = self.rfile.readline(MAX_HEADER_BYTES + 1)
@@ -391,16 +546,41 @@ class ProxyRequestHandler(socketserver.StreamRequestHandler):
                 allow_ports=self.server.allow_ports,
                 resolver=self.server.resolver,
                 extra_forbidden=self.server.extra_forbidden,
+                check_addresses=self.server.upstream_proxy is None,
             )
             if decision.status != 200:
                 self._write_status(decision.status)
                 return decision.status, decision.host or "-", decision.port, 0, 0
-            upstream = _open_target(decision)
+            upstream = None
+            sent = received = 0
             try:
-                self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                sent, received = _relay(self.connection, upstream)
+                if self.server.upstream_proxy is not None:
+                    upstream, leftover = _connect_via_upstream(
+                        self.server.upstream_proxy,
+                        decision.host,
+                        decision.port,
+                        timeout=self.server.connect_timeout,
+                    )
+                    self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    if leftover:
+                        # Handshake bytes already read past the proxy's own header
+                        # block belong to the tunnel stream and must not be lost.
+                        self.connection.sendall(leftover)
+                        received += len(leftover)
+                else:
+                    upstream = _open_target(decision, timeout=self.server.connect_timeout)
+                    self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                relay_sent, relay_received = _relay(
+                    self.connection, upstream, timeout=self.server.relay_timeout
+                )
+                sent += relay_sent
+                received += relay_received
+            except UpstreamProxyError as exc:
+                self._write_status(exc.status)
+                return exc.status, decision.host, decision.port, sent, received
             finally:
-                upstream.close()
+                if upstream is not None:
+                    upstream.close()
             return 200, decision.host, decision.port, sent, received
         try:
             request = parse_proxy_request(method, target)
@@ -423,17 +603,31 @@ class ProxyRequestHandler(socketserver.StreamRequestHandler):
             allow_ports=self.server.allow_ports,
             resolver=self.server.resolver,
             extra_forbidden=self.server.extra_forbidden,
+            check_addresses=self.server.upstream_proxy is None,
         )
         if decision.status != 200:
             self._write_status(decision.status)
             return decision.status, request.host, request.port, 0, 0
-        upstream = _open_target(decision)
+        upstream = None
         try:
-            head = f"{request.method} {request.path} HTTP/1.1\r\n".encode("latin-1")
+            if self.server.upstream_proxy is not None:
+                upstream = _dial_upstream(self.server.upstream_proxy, self.server.connect_timeout)
+                request_line = (
+                    f"{request.method} http://{format_authority(request.host, request.port)}"
+                    f"{request.path} HTTP/1.1\r\n"
+                )
+            else:
+                upstream = _open_target(decision, timeout=self.server.connect_timeout)
+                request_line = f"{request.method} {request.path} HTTP/1.1\r\n"
+            head = request_line.encode("latin-1")
             upstream.sendall(head + forward_headers(headers, request.host, request.port))
-            sent, received = _relay(self.connection, upstream)
+            sent, received = _relay(self.connection, upstream, timeout=self.server.relay_timeout)
+        except UpstreamProxyError as exc:
+            self._write_status(exc.status)
+            return exc.status, request.host, request.port, 0, 0
         finally:
-            upstream.close()
+            if upstream is not None:
+                upstream.close()
         return 200, request.host, request.port, sent, received
 
 
@@ -452,12 +646,18 @@ class ProxyServer(socketserver.ThreadingTCPServer):
         allow_client_cidrs=DEFAULT_ALLOW_CLIENT_CIDRS,
         resolver=None,
         extra_forbidden=None,
+        upstream_proxy=None,
+        connect_timeout=CONNECT_TIMEOUT,
+        relay_timeout=RELAY_TIMEOUT,
     ):
         self.allow_domains = tuple(allow_domains)
         self.allow_ports = frozenset(allow_ports)
         self.allow_client_cidrs = tuple(allow_client_cidrs)
         self.resolver = resolver
         self.extra_forbidden = tuple(extra_forbidden or ())
+        self.upstream_proxy = upstream_proxy
+        self.connect_timeout = connect_timeout
+        self.relay_timeout = relay_timeout
         super().__init__(address, handler)
 
 
@@ -505,7 +705,15 @@ def main(argv=None) -> int:
                         metavar="DOMAIN", help="extra allowlist entry (exact or *.suffix)")
     parser.add_argument("--allow-client-cidr", action="append", default=[],
                         metavar="CIDR", help="extra allowed client source CIDR")
+    parser.add_argument("--upstream-proxy", default=None, metavar="URL",
+                        help="HTTP proxy that carries the tunnels, for example "
+                             "http://127.0.0.1:7897; falls back to "
+                             f"${DEFAULT_UPSTREAM_PROXY_ENV}; empty means direct")
     args = parser.parse_args(argv)
+    try:
+        upstream_proxy = resolve_upstream_proxy(args.upstream_proxy)
+    except ValueError as exc:
+        parser.error("invalid --upstream-proxy value: %s" % exc)
     domains = list(DEFAULT_ALLOW_DOMAINS)
     for pattern in args.allow_domain:
         if pattern not in domains:
@@ -523,8 +731,10 @@ def main(argv=None) -> int:
         (args.host, args.port),
         allow_domains=tuple(domains),
         allow_client_cidrs=tuple(cidrs),
+        upstream_proxy=upstream_proxy,
     )
-    LOG.info("listen=%s:%s", args.host, args.port)
+    LOG.info("listen=%s:%s upstream_proxy=%s", args.host, args.port,
+             upstream_proxy.endpoint() if upstream_proxy is not None else "direct")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

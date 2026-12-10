@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Register (or remove) the three per-user scheduled tasks that keep the local
-    CSBot stack alive on Windows: CSBot-PG15, CSBot-SteamMonitor, CSBot-Backend.
+    Register (or remove) the four per-user scheduled tasks that keep the local
+    CSBot stack alive on Windows: CSBot-PG15, CSBot-SteamMonitor, CSBot-Backend
+    and CSBot-MatrixPushProxy.
 
 .DESCRIPTION
     No administrator rights are needed: every task runs as the current user with
@@ -14,7 +15,7 @@
         "effectively forever" (the GUI's "Indefinitely" is not exposed by the cmdlet).
         Every start action is idempotent, so repeated ticks never spawn duplicates.
 
-    Action shape (one call chain for all three tasks):
+    Action shape (one call chain for all four tasks):
       wscript.exe //B //Nologo <this dir>\launch-hidden.vbs
           "powershell.exe" -NoProfile -ExecutionPolicy Bypass -File <ctl.ps1> start ...
 
@@ -28,7 +29,7 @@
         exactly one pair of quotes reaches CreateProcess per argument. Do not add
         extra quotes in either layer.
 
-    -Uninstall unregisters only these three task names and silently skips names that do
+    -Uninstall unregisters only these four task names and silently skips names that do
     not exist, so it is safe to run repeatedly and easy to roll back.
 
     Credentials: the tasks carry no secrets. PostgreSQL's password lives in a separate
@@ -43,7 +44,8 @@
     PostgreSQL data directory. Required when registering, ignored by -Uninstall.
 
 .PARAMETER Uninstall
-    Remove CSBot-PG15, CSBot-SteamMonitor and CSBot-Backend instead of registering them.
+    Remove CSBot-PG15, CSBot-SteamMonitor, CSBot-Backend and CSBot-MatrixPushProxy
+    instead of registering them.
 
 .PARAMETER BackendEnvFile
     Optional KEY=VALUE file passed to csbot-ctl.ps1 -EnvFile, so the backend gets
@@ -51,6 +53,20 @@
 
 .PARAMETER SteamEnvFile
     Optional KEY=VALUE file passed to steam-monitor-ctl.ps1 -EnvFile.
+
+.PARAMETER SkipPushProxy
+    Do not register CSBot-MatrixPushProxy (for hosts that do not run the local
+    Matrix push proxy).
+
+.PARAMETER PushProxyBindHost
+    Bind address for the push proxy task. Default: 100.114.230.23 (Tailnet).
+
+.PARAMETER PushProxyPort
+    Port for the push proxy task. Default: 18080.
+
+.PARAMETER PushProxyUpstreamProxy
+    HTTP upstream proxy for the push proxy task. Default: http://127.0.0.1:7897
+    (local Clash). Empty string keeps direct connections.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -62,12 +78,21 @@ param(
 
     [string]$SteamEnvFile,
 
+    [switch]$SkipPushProxy,
+
+    [string]$PushProxyBindHost = '100.114.230.23',
+
+    [ValidateRange(1, 65535)]
+    [int]$PushProxyPort = 18080,
+
+    [string]$PushProxyUpstreamProxy = 'http://127.0.0.1:7897',
+
     [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
 
-$taskNames = @('CSBot-PG15', 'CSBot-SteamMonitor', 'CSBot-Backend')
+$taskNames = @('CSBot-PG15', 'CSBot-SteamMonitor', 'CSBot-Backend', 'CSBot-MatrixPushProxy')
 
 function Stop-WithError {
     param([string]$Message)
@@ -99,8 +124,9 @@ $launcherVbs = Join-Path $scriptsDirectory 'launch-hidden.vbs'
 $pgControl = Join-Path $scriptsDirectory 'pg15-ctl.ps1'
 $steamControl = Join-Path $scriptsDirectory 'steam-monitor-ctl.ps1'
 $backendControl = Join-Path $scriptsDirectory 'csbot-ctl.ps1'
+$pushProxyControl = Join-Path $scriptsDirectory 'matrix-push-proxy-ctl.ps1'
 
-foreach ($requiredFile in @($launcherVbs, $pgControl, $steamControl, $backendControl)) {
+foreach ($requiredFile in @($launcherVbs, $pgControl, $steamControl, $backendControl, $pushProxyControl)) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
         Stop-WithError ("Required script not found: {0}" -f $requiredFile)
     }
@@ -205,6 +231,15 @@ $backendTaskArguments = @(
     '-Environment', 'prod',
     '-LogDir', (Join-Path $repoRoot 'logs')
 )
+$pushProxyTaskArguments = @(
+    'start',
+    '-BindHost', $PushProxyBindHost,
+    '-Port', [string]$PushProxyPort,
+    '-LogDir', (Join-Path $repoRoot 'logs')
+)
+if (-not [string]::IsNullOrWhiteSpace($PushProxyUpstreamProxy)) {
+    $pushProxyTaskArguments += @('-UpstreamProxy', $PushProxyUpstreamProxy.Trim())
+}
 
 # Optional env files are forwarded verbatim; their values are never printed here.
 foreach ($pair in @(
@@ -244,6 +279,14 @@ $taskDefinitions = @(
     }
 )
 
+if (-not $SkipPushProxy) {
+    $taskDefinitions += [pscustomobject]@{
+        Name        = 'CSBot-MatrixPushProxy'
+        Description = 'Local Matrix push proxy (matrix_push_proxy.py, tailnet -> local Clash): start at logon and re-check every 5 minutes (idempotent).'
+        Action      = New-CsbotTaskAction -ControlScript $pushProxyControl -ControlArguments $pushProxyTaskArguments
+    }
+}
+
 foreach ($definition in $taskDefinitions) {
     if (-not $PSCmdlet.ShouldProcess($definition.Name, 'Register scheduled task')) {
         continue
@@ -258,5 +301,5 @@ foreach ($definition in $taskDefinitions) {
     Write-Host ("Registered task: {0}" -f $definition.Name)
 }
 
-Write-Host 'Done. Tasks: CSBot-PG15, CSBot-SteamMonitor, CSBot-Backend (per-user, no admin required).'
+Write-Host 'Done. Tasks: CSBot-PG15, CSBot-SteamMonitor, CSBot-Backend, CSBot-MatrixPushProxy (per-user, no admin required).'
 Write-Host 'Uninstall with: .\register-tasks.ps1 -Uninstall'
