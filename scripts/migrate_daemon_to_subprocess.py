@@ -730,24 +730,43 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
 
 
 def _decompress_zstd(source: Path, destination: Path) -> None:
-    """Decompress a ``.zstd`` session log using Node's built-in ``node:zlib``."""
+    """Decompress a multi-frame ``.zstd`` session log via Node ``createZstdDecompress``."""
     node = shutil.which('node')
     if not node:
         raise MigrationError('node executable is required to decompress .zstd session logs')
     script = (
-        "const fs = require('node:fs'), zlib = require('node:zlib');"
-        "const out = zlib.zstdDecompressSync(fs.readFileSync(process.argv[1]));"
-        "fs.writeFileSync(process.argv[2], out);"
+        "const fs = require('node:fs'), zlib = require('node:zlib'), {pipeline} = require('node:stream/promises');"
+        "pipeline(fs.createReadStream(process.argv[1]), zlib.createZstdDecompress(), fs.createWriteStream(process.argv[2]))"
+        ".catch(e => { console.error(e.message || e); process.exit(1); });"
     )
     result = subprocess.run(
         [node, '-e', script, str(source), str(destination)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=120,
     )
     if result.returncode != 0:
         raise MigrationError(f'failed to decompress {source.name}: {result.stderr.strip()[:200]}')
 
 
-def _install_session(source: Path, destination: Path) -> None:
+def _rewrite_session_header_cwd(path: Path, target_cwd: str) -> None:
+    """Update the ``cwd`` field in the session JSONL header line to the local workspace."""
+    raw = path.read_bytes()
+    nl = raw.find(b'\n')
+    if nl <= 0:
+        return
+    try:
+        header = json.loads(raw[:nl].decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return
+    if not isinstance(header, dict) or header.get('type') != 'session':
+        return
+    if header.get('cwd') == target_cwd:
+        return
+    header['cwd'] = target_cwd
+    new_first = json.dumps(header, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    path.write_bytes(new_first + raw[nl:])
+
+
+def _install_session(source: Path, destination: Path, *, target_cwd: str | None = None) -> None:
     """Copy (or zstd-decompress) one session log atomically, preserving mtime and 0600 mode."""
     descriptor, temporary_name = tempfile.mkstemp(
         prefix='.session-', suffix='.tmp', dir=str(destination.parent))
@@ -758,6 +777,8 @@ def _install_session(source: Path, destination: Path) -> None:
             _decompress_zstd(source, temporary)
         else:
             shutil.copyfile(source, temporary)
+        if target_cwd:
+            _rewrite_session_header_cwd(temporary, target_cwd)
         shutil.copystat(source, temporary)
         _private(temporary)
         os.replace(temporary, destination)
@@ -814,7 +835,8 @@ def apply_sessions(state_dir: Path, overwrite: bool = False,
                 entry['destination'], entry['scope'])
             continue
         _prepare_parents(entry['destination'].parent, state_dir)
-        _install_session(entry['source'], entry['destination'])
+        _install_session(entry['source'], entry['destination'],
+                         target_cwd=local_workspace(state_dir, entry['scope']))
         result['deduplicated'] += _prune_duplicate_project_sessions(
             entry['destination'], entry['scope'])
         if action == 'replace':
