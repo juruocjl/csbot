@@ -1006,7 +1006,8 @@ class DaemonMigrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), expected_rows)
             local = str((self.state / 'scopes' / scope / 'workspace').resolve())
             self.assertEqual({row[1] for row in rows}, {local})
-        session = MIGRATE.session_target(self.state, SCOPE_A)
+        session = MIGRATE.session_target(
+            self.state, SCOPE_A, project_dir_name=f'scopes-{SCOPE_A}-workspace')
         self.assertTrue(session.is_file())
         self.assertEqual(session.read_text(encoding='utf-8'), '{"kind":"user"}\n')
 

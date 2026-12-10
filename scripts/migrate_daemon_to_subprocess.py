@@ -666,15 +666,20 @@ def _session_decision(source: Path, destination: Path, overwrite: bool) -> str:
 SESSION_FILENAMES = ('session.v3.jsonl.zstd', 'session.v3.jsonl')
 
 
-def session_target(state_dir: Path, scope: str, filename: str = 'session.v3.jsonl') -> Path:
-    """The subprocess harness session path for one scope and its local workspace.
+def session_target(state_dir: Path, scope: str, filename: str = 'session.v3.jsonl',
+                   project_dir_name: str | None = None) -> Path:
+    """The subprocess harness session path for one scope.
 
-    Preserves the source filename (``session.v3.jsonl.zstd`` for DSH 0.1.5
-    zstd default, or ``session.v3.jsonl`` for legacy uncompressed logs).
+    DSH validates that a session log's parent project directory matches
+    ``projectKey(header.cwd)``. Keeping the source ``web-sessions`` project
+    directory name preserves that invariant byte-for-byte without touching
+    compressed zstd frames; callers without a source directory fall back to
+    ``project_key(local_workspace(state_dir, scope))``.
     """
+    project = project_dir_name or project_key(local_workspace(state_dir, scope))
     return (
         state_dir / 'scopes' / scope / 'harness' / 'sessions'
-        / project_key(local_workspace(state_dir, scope))
+        / project
         / encode_segment('csbot-' + scope)
         / filename
     )
@@ -698,7 +703,8 @@ def plan_sessions(state_dir: Path, overwrite: bool = False) -> list[dict]:
             source = session_dir / filename
             if source.is_symlink() or not source.is_file():
                 continue
-            destination = session_target(state_dir, scope, filename)
+            destination = session_target(state_dir, scope, filename,
+                                         project_dir_name=candidate.name)
             entries.append({
                 'scope': scope,
                 'prefix': scope_prefix(scope),
