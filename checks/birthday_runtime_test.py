@@ -337,7 +337,6 @@ def _load_plugin() -> dict:
         'runtime_config': runtime_config,
         'state_store': lambda: store,
         'ai_ask_main': ai_ask,
-        '_ai_chat_link': lambda run_id: f'https://cs.example.com/ai-chat?chatId={run_id}',
         'SUPERUSER': superuser,
         'MessageSegment': MessageSegment,
         'ActionFailed': ActionFailed,
@@ -560,7 +559,7 @@ class BirthdayScheduleTest(unittest.IsolatedAsyncioTestCase):
         bot = MockBot([dict(MEMBER_1001)], PROFILES)
         reply = await self.ns['send_test_wish'](bot, GID, '2002', '1001', True)
         self.assertIn('预览', reply)
-        self.assertIn('AI 记录', reply)
+        self.assertNotIn('http', reply)
         self.assertEqual(bot.notices(), [])
         self.assertIsNone(self.ns['_store'].get_birthday_wish(GID, '1001', 2026))
 

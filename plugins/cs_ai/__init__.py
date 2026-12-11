@@ -1169,10 +1169,8 @@ async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_i
         base_persona=base_persona)
 
 
-def _ai_chat_link(chat_id: str) -> str:
-    from ai_runtime.store import state_store
-    target=state_store().short_run_id(chat_id) or chat_id
-    return config.cs_domain+f'/ai-chat?chatId={target}'
+# 防风控：QQ 群内不再附带任何网站文本外链（含 ai-chat 会话链接）。
+# 会话记录仍照常落库，网页端/数据库可自行查询；群内只保留纯文本 ACK。
 
 
 async def ai_ask2(
@@ -1221,12 +1219,12 @@ async def ai_ask2(
             try:accepted=await steer_run(target,f'QQ用户 {uid} 补充当前问题：{text}')
             except ValueError as exc:
                 publish(target,{'type':'supplement','text':text,'delivery':'unknown'})
-                return MessageSegment.at(uid)+' '+str(exc)+' '+_ai_chat_link(target)
+                return MessageSegment.at(uid)+' '+str(exc)
             if accepted:
                 publish(target,{'type':'supplement','text':text,'delivery':'accepted'})
                 from ..allmsg.outgoing import current_run
                 current_run.set(target)
-                return MessageSegment.at(uid)+' 补充收到了，会接着一起看。'+_ai_chat_link(target)
+                return MessageSegment.at(uid)+' 补充收到了，会接着一起看。'
 
     if notify:
         if config.cs_ai_engine=='dsh':
@@ -1234,7 +1232,7 @@ async def ai_ask2(
             try:register(chat_id,group_id,uid,text)
             except ValueError as exc:return MessageSegment.at(uid)+' '+str(exc)
         try:
-            await notify(MessageSegment.at(uid)+' 我看看，记录在这里：'+_ai_chat_link(chat_id))
+            await notify(MessageSegment.at(uid)+' 我看看')
         except Exception:
             logger.warning('AI progress notification failed; continuing the registered request')
 

@@ -34,7 +34,7 @@ require("runtime_config")
 from ..runtime_config import runtime_config
 
 require("cs_ai")
-from ..cs_ai import _ai_chat_link, ai_ask_main
+from ..cs_ai import ai_ask_main
 from ..cs_ai.output_guard import QQ_GUARD_BLOCKED_TEXT, QQ_GUARD_FAILED_TEXT
 
 from ai_runtime.store import state_store
@@ -590,17 +590,16 @@ async def send_test_wish(bot, gid: str, actor_uid: str, target_uid: str,
         profile_year=row.get("profile_year"),
     )
     try:
-        text, run_id = await _generate_wish(gid, wish_member, now_shanghai().date())
+        text, _ = await _generate_wish(gid, wish_member, now_shanghai().date())
     except Exception as exc:
         return f"生日祝福测试生成失败：{type(exc).__name__}"
-    link = _ai_chat_link(run_id)
     if dry:
-        return f"生日祝福预览（未发送）：\n{text}\n\nAI 记录：{link}"
+        return f"生日祝福预览（未发送）：\n{text}"
     try:
         delivered_via = await _send_notice(bot, gid, target_uid, text)
     except Exception as exc:
         return f"生日祝福测试发送失败：{type(exc).__name__}"
-    return f"已在当前群发送测试生日祝福（{delivered_via}）。\nAI 记录：{link}"
+    return f"已在当前群发送测试生日祝福（{delivered_via}）。"
 
 
 async def _run_startup_birthday_sync(bot) -> None:

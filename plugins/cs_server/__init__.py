@@ -1735,9 +1735,10 @@ async def send_page_image(path: str = Body(..., embed=True), info: AuthSession =
             message=Message(image_segment(screenshot))
         )
         
+        # 防风控：网页端“分享到群”只发图片与纯文本提示，不再附带站点文本外链。
         await bot.send_group_msg(
             group_id=int(info.group_id),
-            message=MessageSegment.at(info.user_id) + " 分享了 " + (config.cs_domain + path)
+            message=MessageSegment.at(info.user_id) + " 分享了这张图"
         )
         return SendResponse(success=True)
     else:

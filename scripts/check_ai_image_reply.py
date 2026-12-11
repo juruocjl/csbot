@@ -23,7 +23,7 @@ async def main():
         from ai_runtime.media import media_cache
         from ai_runtime.store import state_store
         source=Path(__file__).resolve().parents[1]/'plugins/cs_ai/__init__.py'
-        functions=[n for n in ast.parse(source.read_text()).body if isinstance(n,(ast.AsyncFunctionDef,ast.FunctionDef)) and n.name in ('ai_ask2','_ai_chat_link')]
+        functions=[n for n in ast.parse(source.read_text()).body if isinstance(n,(ast.AsyncFunctionDef,ast.FunctionDef)) and n.name in ('ai_ask2',)]
         module=ast.Module(body=functions,type_ignores=[])
         raw=BytesIO();Image.new('RGB',(8,8),'blue').save(raw,format='PNG')
         cache=media_cache();digest=cache.put(raw.getvalue(),private=True)
@@ -31,8 +31,8 @@ async def main():
         key=uuid.uuid4().hex;store=state_store()
         store.execute('INSERT INTO run_images VALUES(?,?,?,?)',('image',key,digest,'chart'))
         async def ask(*args,**kwargs):return '图在这。'
-        namespace=dict(uuid=uuid,Message=Message,MessageSegment=MessageSegment,image_segment=image_segment,Bot=object,
-            group_id_from_sid=lambda x:'g',_format_ai_message=lambda m,ids,names:str(m),re=re,config=SimpleNamespace(cs_ai_engine='dsh',cs_domain='https://fixture.invalid'),__package__='plugins.cs_ai',
+        namespace=dict(uuid=uuid,Message=Message,MessageSegment=MessageSegment,image_segment=image_segment,Bot=object,media_cache=media_cache,
+            group_id_from_sid=lambda x:'g',_format_ai_message=lambda m,ids,names,rid=None:str(m),re=re,config=SimpleNamespace(cs_ai_engine='dsh',cs_domain='https://fixture.invalid'),__package__='plugins.cs_ai',
             logger=SimpleNamespace(info=lambda *a:None,error=lambda *a:None),ai_ask_main=ask,_should_forward_ai_result=lambda s:False,_render_at_segments=Message)
         exec(compile(module,str(source),'exec'),namespace)
         reply=await namespace['ai_ask2'](None,'123','group_g_123',None,Message('画图'),Message('画图'),chat_id=key)
@@ -49,18 +49,18 @@ async def main():
         store.execute("UPDATE runs SET status='running' WHERE id=?",(key,))
         notifications=[]
         async def notify(message):
-            # The URL must reference an already registered request.
-            linked=str(message).split('chatId=')[-1]
-            assert store.resolve_run_id(linked,'g','123')
-            notifications.append(str(message))
+            # 防风控：QQ 群内 ACK 必须是纯文本，不得带任何网站外链。
+            text=str(message)
+            assert 'http://' not in text and 'https://' not in text and 'chatId=' not in text, text
+            notifications.append(text)
         module=SimpleNamespace(current_run=contextvars.ContextVar('fixture_run'))
         with patch.dict(sys.modules,{'plugins.allmsg.outgoing':module}),patch('ai_runtime.runner.steer_run',AsyncMock(return_value=True)):
             response=await namespace['ai_ask2'](None,'123','group_g_123',None,Message('补充：还有这个'),Message('补充：还有这个'),chat_id='unused-id',notify=notify)
-            assert f'chatId={store.short_run_id(key)}' in str(response) and not notifications and not store.get_run('unused-id')
+            assert '补充收到了' in str(response) and 'http' not in str(response) and not notifications and not store.get_run('unused-id')
         with patch('ai_runtime.runner.steer_run',AsyncMock(return_value=False)):
             await namespace['ai_ask2'](None,'123','group_g_123',None,Message('补充：错过了'),Message('补充：错过了'),chat_id='fallback-id',notify=notify)
-            assert len(notifications)==1 and f'chatId={store.short_run_id("fallback-id")}' in notifications[0]
-        print('PASS: inserted QQ supplement links existing run without phantom notification; late supplement registers before notifying')
+            assert len(notifications)==1 and '我看看' in notifications[0]
+        print('PASS: inserted QQ supplement links existing run without phantom notification; late supplement registers before notifying; every QQ ACK is plain text without links')
         namespace['ai_ask_main']=AsyncMock(side_effect=RuntimeError('fixture model config failure'))
         await namespace['ai_ask2'](None,'123','group_g_123',None,Message('test'),Message('test'),chat_id='failed-id',notify=notify)
         assert store.get_run('failed-id')['status']=='interrupted'

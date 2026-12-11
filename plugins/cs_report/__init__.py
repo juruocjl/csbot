@@ -164,7 +164,7 @@ async def send_day_report_function():
         await bot.send_msg(
             message_type="group",
             group_id=groupid,
-            message=Message("日报正在生成中：") + Message(config.cs_domain + f"/ai-chat?chatId={chat_id}")
+            message=Message("日报正在生成中")
         )
         ai_report = await ai_ask_main(
             "",
@@ -191,7 +191,7 @@ async def send_week_report():
         await bot.send_msg(
             message_type="group",
             group_id=groupid,
-            message=Message("周报正在生成中：") + Message(config.cs_domain + f"/ai-chat?chatId={chat_id}")
+            message=Message("周报正在生成中")
         )
         ai_report = await ai_ask_main(
             "",
