@@ -6,6 +6,7 @@ from nonebot.permission import SUPERUSER
 from nonebot.params import CommandArg
 from nonebot import on_command
 from nonebot import get_bot
+from nonebot import get_driver
 from nonebot import require
 from nonebot import logger
 
@@ -43,14 +44,104 @@ config = get_plugin_config(Config)
 
 headers = {'ApiToken': config.csqaq_api, 'Content-Type': 'application/json'}
 
-import requests
+driver = get_driver()
 
-try:
-    res = requests.post("https://api.csqaq.com/api/v1/sys/bind_local_ip", headers=headers, timeout=5)
-    assert(res.json()['code'] == 200)
-    logger.info("Bind csqaq api success: " + res.text)
-except:
-    logger.error("Bind csqaq api fail")
+CSQAQ_API_BASE = "https://api.csqaq.com"
+CSQAQ_BIND_LOCAL_IP_URL = CSQAQ_API_BASE + "/api/v1/sys/bind_local_ip"
+# 自动重绑最短冷却：上游连续报“IP不符”或并发请求时不反复刷 bind_local_ip。
+CSQAQ_REBIND_COOLDOWN = 30.0
+# 仅记录“自动重绑”的最近一次时间；启动阶段的强制绑定不占用冷却。
+_last_auto_bind_at: float | None = None
+_bind_lock = asyncio.Lock()
+
+
+def _is_csqaq_ip_mismatch(payload: object) -> bool:
+    """识别 csqaq“当前环境IP与账户所绑定的IP不符”类错误。"""
+    if not isinstance(payload, dict) or payload.get("code") == 200:
+        return False
+    msg = str(payload.get("msg") or payload.get("message") or "")
+    compact = msg.replace(" ", "").lower()
+    if not compact:
+        return False
+    return "ip不符" in compact or ("ip" in compact and ("绑定" in msg or "不符" in msg))
+
+
+async def bind_csqaq_local_ip(*, force: bool = True) -> bool:
+    """用与所有业务请求完全相同的 ``get_session()`` 重新绑定 csqaq 出口 IP。
+
+    旧实现走 ``requests``（默认 ``trust_env=True``，会继承代理环境变量），
+    与 aiohttp 业务请求不是同一条出口，导致绑定 IP 与请求 IP 不一致。
+    ``force=False`` 时受 ``CSQAQ_REBIND_COOLDOWN`` 冷却保护并串行化，
+    返回是否绑定成功。
+    """
+    global _last_auto_bind_at
+    async with _bind_lock:
+        now = time.monotonic()
+        if (
+            not force
+            and _last_auto_bind_at is not None
+            and now - _last_auto_bind_at < CSQAQ_REBIND_COOLDOWN
+        ):
+            logger.warning(
+                f"csqaq 自动重绑仍在 {CSQAQ_REBIND_COOLDOWN:.0f}s 冷却内，本次跳过 bind_local_ip"
+            )
+            return False
+        if not force:
+            _last_auto_bind_at = now
+        try:
+            async with get_session().post(
+                CSQAQ_BIND_LOCAL_IP_URL, headers=headers, timeout=10
+            ) as res:
+                data = await res.json(content_type=None)
+        except Exception as exc:  # 网络/解析异常只记日志，不冒泡打断业务
+            logger.error(f"Bind csqaq api fail via shared session: {exc}")
+            return False
+    if isinstance(data, dict) and data.get("code") == 200:
+        logger.info("Bind csqaq api success via shared aiohttp session")
+        return True
+    code_val = data.get("code") if isinstance(data, dict) else "invalid-response"
+    logger.error(f"Bind csqaq api fail via shared session: code={code_val}")
+    return False
+
+
+async def _csqaq_send(method: str, url: str, **kwargs) -> tuple[int, dict]:
+    """单次调用 api.csqaq.com，返回 (HTTP 状态码, JSON 载荷)。"""
+    async with get_session().request(method, url, headers=headers, **kwargs) as res:
+        status = res.status
+        try:
+            payload = await res.json(content_type=None)
+        except Exception:
+            text = (await res.text())[:300]
+            payload = {"code": status, "msg": f"HTTP {status} {text}".strip()}
+    if not isinstance(payload, dict):
+        payload = {"code": status, "msg": str(payload)[:300]}
+    return status, payload
+
+
+async def _csqaq_request(method: str, url: str, **kwargs) -> dict:
+    """所有 api.csqaq.com 业务请求的统一入口。
+
+    命中“IP不符”时用同一个 ``get_session()`` 自动重绑并重试 1 次；
+    重绑失败或处于冷却期则不重试，最终失败仍 ``logger.error`` 保留可观测性。
+    """
+    status, payload = await _csqaq_send(method, url, **kwargs)
+    if _is_csqaq_ip_mismatch(payload):
+        logger.warning(
+            f"csqaq 返回 IP 不符(code={payload.get('code')})，尝试同出口自动重绑后重试 1 次"
+        )
+        if await bind_csqaq_local_ip(force=False):
+            status, payload = await _csqaq_send(method, url, **kwargs)
+    if payload.get("code") != 200:
+        logger.error(
+            f"csqaq 请求失败 {method} {url}: code={payload.get('code')} msg={payload.get('msg')}"
+        )
+    return payload
+
+
+@driver.on_startup
+async def _bind_csqaq_local_ip_on_startup():
+    """启动阶段先绑一次；事件循环就绪后才能复用 aiohttp session。"""
+    await bind_csqaq_local_ip(force=True)
 
 
 class DataManager:
@@ -66,9 +157,8 @@ class DataManager:
         while len(goods_list) > 0:
             now_goods = goods_list[:50]
             goods_list = goods_list[50:]
-            async with get_session().post("https://api.csqaq.com/api/v1/goods/getPriceByMarketHashName", data=json.dumps({"marketHashNameList": now_goods}),headers=headers) as res:
-                data = await res.json()
-            if data['code'] == 200:
+            data = await _csqaq_request("POST", CSQAQ_API_BASE + "/api/v1/goods/getPriceByMarketHashName", data=json.dumps({"marketHashNameList": now_goods}))
+            if data.get('code') == 200:
                 async with async_session_factory() as session:
                     async with session.begin():
                         for marketHashName, good_info in data['data']['success'].items():
@@ -86,7 +176,7 @@ class DataManager:
                             )
                             session.add(new_info)
             else:
-                logger.error("update_goods "+data['msg'])
+                logger.error("update_goods " + str(data.get('msg')))
 
     async def getallgoods(self) -> list[str]:
         async with async_session_factory() as session:
@@ -220,20 +310,28 @@ async def baojia_function():
 
 @search.handle()
 async def search_function(args: Message = CommandArg()):
-    async with get_session().get("https://api.csqaq.com/api/v1/search/suggest", params={"text": args.extract_plain_text()}, headers=headers) as res:
-        data = await res.json()
-    if data['code'] == 200:
+    data = await _csqaq_request(
+        "GET",
+        CSQAQ_API_BASE + "/api/v1/search/suggest",
+        params={"text": args.extract_plain_text()},
+    )
+    if data.get('code') == 200:
         await search.finish(("搜索结果\n" + "\n".join([f"{item['id']}. {item['value']}" for item in data['data'][:10]])).strip())
     else:
-        await search.finish("搜索出错 " + data['msg'])
+        await search.finish("搜索出错 " + str(data.get('msg')))
 
 @addgoods.handle()
 async def addgoods_function(message: MessageEvent, args: Message = CommandArg()):
     uid = message.get_user_id()
     res = ""
     try:
-        async with get_session().get("https://api.csqaq.com/api/v1/info/good", params={"id": args.extract_plain_text()}, headers=headers) as resgood:
-            data = await resgood.json()
+        data = await _csqaq_request(
+            "GET",
+            CSQAQ_API_BASE + "/api/v1/info/good",
+            params={"id": args.extract_plain_text()},
+        )
+        if data.get("code") != 200:
+            raise RuntimeError(data.get("msg") or f"code={data.get('code')}")
         await asyncio.sleep(1.1)
         await db.update_goods([data['data']['goods_info']['market_hash_name']])
         with open(goods_dir / f"{data['data']['goods_info']['id']}.jpg", "wb") as f:
