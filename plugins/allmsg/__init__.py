@@ -307,6 +307,13 @@ async def get_image(file: str, url: str, bot: Bot | None = None) -> bytes:
         if len(file) > limit * 4 // 3 + 32:
             raise ValueError("image exceeds download limit")
         return base64.b64decode(file[9:], validate=True)
+    try:
+        from .inbound_image_repair import cached_bytes_for_file as _cached_bytes
+        cached = _cached_bytes(file)
+        if cached:
+            return cached
+    except Exception:  # noqa: BLE001 - 缓存不可用时继续原有下载/回传路径
+        pass
     target = url or (file if file.startswith(("https://", "http://")) else "")
     last_error: Exception | None = None
     if target and not _url_needs_rkey(target):
@@ -346,13 +353,20 @@ def _needs_repeat_image_rebuild(data) -> bool:
     现场 ``llbot:18332`` 的 ``uri2local`` 只认本地绝对路径 / URL / base64；
     入站 ``url`` 为空、``file`` 只剩纯哈希文件名时会被判成
     ``不支持的文件类型: 2`` -> ``ActionFailed``。已有可用公网 URL（含 rkey）、
-    base64 内联字节或真实存在的本地绝对路径都保持原样。
+    base64 内联字节或真实存在的本地绝对路径都保持原样。本模块补全的回环短时
+    URL 必须视为“需要重建”，否则复读会把只在本机有效的链接发到平台。
     """
     if not isinstance(data, dict):
         return False
     file = str(data.get("file") or data.get("path") or "")
     url = str(data.get("url") or "")
     if url.startswith(("http://", "https://")) and not _url_needs_rkey(url):
+        try:
+            from .inbound_image_repair import is_local_repair_url as _is_local_repair
+            if _is_local_repair(url):
+                return True
+        except Exception:  # noqa: BLE001 - 模块不可用时保持旧行为
+            pass
         return False
     if file.startswith(("base64://", "http://", "https://", "file://")):
         return False
@@ -772,9 +786,11 @@ require("nonebot_plugin_apscheduler")
 from .member_info_cache import install as install_member_info_cache
 from .group_info_cache import install as install_group_info_cache
 from .outgoing import install as install_outgoing_archive
+from .inbound_image_repair import install as install_inbound_image_repair
 install_member_info_cache()
 install_group_info_cache()
 install_outgoing_archive()
+install_inbound_image_repair()
 
 @talk_trend.handle()
 async def talk_trend_function(event: GroupMessageEvent, args: Message = CommandArg()):

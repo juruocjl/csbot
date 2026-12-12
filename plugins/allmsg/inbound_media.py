@@ -15,7 +15,10 @@
 * 上传必须携带 ``CS_INBOUND_MEDIA_TOKEN``（为空时回退
   ``ONEBOT_ACCESS_TOKEN``）；两者都没有时 fail-closed 返回 503，绝不匿名收图。
 * 任何异常/日志/响应都不回显 token 值。
-* 不提供公网 ``GET``/``DELETE`` 下载接口，最小化暴露面。
+* 只提供 ``127.0.0.1`` / ``::1`` 回环读取的 ``GET``/``HEAD`` 端点：高熵随机
+  ``media_id`` 即不可猜测 token，短 TTL 自动过期；任何带代理转发头
+  （``X-Forwarded-For`` 等）或非回环来源的请求一律 404，绝不把群图暴露到公网。
+  该端点只给同进程的 ``nonebot_plugin_memes`` / ``uniseg`` 取图使用。
 
 注意：``get()`` 命中后只刷新 LRU、不立即删除条目，靠短 TTL 惰性过期，避免同图
 并发消费或重试时误丢。
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import math
 import os
 import re
@@ -48,6 +52,14 @@ _SAFE_HEADERS = {
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
 }
+#: 反向代理一旦带上这些头，说明请求来自公网侧，绝不按回环放行。
+_LOOPBACK_BLOCKED_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+)
 
 
 def _read_config_raw(name: str) -> str | None:
@@ -295,6 +307,66 @@ def lookup(media_id: str, *, now: float | None = None) -> tuple[bytes, str] | No
     return _STORE.get(media_id, now=now)
 
 
+def remember_image(data: bytes) -> str | None:
+    """把已拿到的原图字节放进同一个短时暂存并返回 ``media_id``。
+
+    入站图片 URL 补全使用：``llbot`` 的 ``get_image`` 可能只回 base64（小图或
+    直推失败），此时没有现成的 ``media_id``。这里按同一份 ``Settings`` 暂存，
+    让 ``memes`` 等插件仍能通过回环 URL 读取原字节；无法识别或超限时返回 None。
+    """
+    settings = Settings.from_env()
+    if not settings.enabled:
+        return None
+    sniffed = sniff_image(data)
+    if sniffed is None:
+        return None
+    ext, mime = sniffed
+    return _STORE.put(
+        data,
+        ext,
+        mime,
+        ttl=settings.ttl_seconds,
+        max_items=settings.max_items,
+        max_total_bytes=settings.max_total_bytes,
+        max_single_bytes=settings.max_single_bytes,
+    )
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    candidate = str(host).strip().lower()
+    if candidate in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def is_loopback_request(request) -> bool:
+    """严格判定请求是否来自本机回环；出现代理转发头即拒绝。"""
+    try:
+        headers = request.headers
+    except Exception:  # pragma: no cover - 非 ASGI 请求一律拒绝
+        return False
+    for name in _LOOPBACK_BLOCKED_HEADERS:
+        try:
+            value = headers.get(name)
+        except Exception:  # pragma: no cover
+            value = None
+        if str(value or "").strip():
+            return False
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None)
+    if host is None and isinstance(client, (tuple, list)) and client:
+        host = client[0]
+    return _is_loopback_host(host)
+
+
 # ------------------------------------------------------------------------- HTTP
 def _json_response(status_code: int, payload: dict):
     from fastapi.responses import JSONResponse
@@ -382,17 +454,58 @@ async def _handle_upload(request):
     )
 
 
+async def _handle_download(request, media_id: str, *, with_body: bool):
+    """回环读取：非本机来源或带代理转发头一律按 404 处理，不暴露存在性。"""
+    from fastapi import Response
+
+    headers = dict(_SAFE_HEADERS)
+    if not is_loopback_request(request):
+        return Response(
+            content=b"", status_code=404, media_type="text/plain", headers=headers
+        )
+    entry = lookup(media_id)
+    if entry is None:
+        return Response(
+            content=b"", status_code=404, media_type="text/plain", headers=headers
+        )
+    data, mime = entry
+    headers["Content-Length"] = str(len(data))
+    return Response(
+        content=data if with_body else b"", media_type=mime, headers=headers
+    )
+
+
 def register_routes(app) -> None:
-    """把 ``POST /api/inbound-media/``（含无尾斜杠）注册到 NoneBot 的 FastAPI。"""
+    """注册入站暂存路由到 NoneBot 的 FastAPI。
+
+    * ``POST /api/inbound-media/``（含无尾斜杠）供 ``llbot`` 鉴权直推原图；
+    * ``GET/HEAD /api/inbound-media/{media_id}`` 仅供本机回环取图。
+    """
     from fastapi import Request
 
     async def inbound_media_upload(request):
         return await _handle_upload(request)
 
+    async def inbound_media_download(request, media_id: str):
+        return await _handle_download(request, media_id, with_body=True)
+
+    async def inbound_media_download_head(request, media_id: str):
+        return await _handle_download(request, media_id, with_body=False)
+
     # ``from __future__ import annotations`` 会把注解编译成字符串，而 FastAPI 只会
     # 在模块全局域里解析它，看不到 register_routes 里局部导入的 Request。这里直接
     # 写入运行时类型，确保 Request 依赖注入生效（否则会退化成必填 query 参数）。
-    inbound_media_upload.__annotations__["request"] = Request
+    for handler in (
+        inbound_media_upload,
+        inbound_media_download,
+        inbound_media_download_head,
+    ):
+        handler.__annotations__["request"] = Request
 
     for path in (ROUTE_PATH, ROUTE_PATH.rstrip("/")):
         app.post(path, include_in_schema=False)(inbound_media_upload)
+
+    # 先注册 HEAD、再注册 GET：避免框架把 HEAD 自动补进 GET 后截走整个响应体。
+    download_path = f"{ROUTE_PATH}{{media_id}}"
+    app.head(download_path, include_in_schema=False)(inbound_media_download_head)
+    app.get(download_path, include_in_schema=False)(inbound_media_download)
