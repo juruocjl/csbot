@@ -1,6 +1,7 @@
 from nonebot import get_plugin_config
 from nonebot.plugin import PluginMetadata
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, NoticeEvent, Message, MessageSegment, Bot
+from nonebot.adapters.onebot.v11.exception import ActionFailed, NetworkError
 from nonebot import logger
 from nonebot import on_command, on_notice, on_message
 from nonebot import require
@@ -14,6 +15,7 @@ from nonebot_plugin_apscheduler import scheduler
 require("allmsg")
 from ..allmsg import db as db_all
 from ..allmsg import myallmsg
+from ..allmsg import build_repeat_message
 
 require("cs_db_val")
 from ..cs_db_val import db as db_val
@@ -308,7 +310,22 @@ async def fuducheck_function(bot: Bot, message: GroupMessageEvent, mhs: str) -> 
         if nowpoint > 0:
             await addpoint(gid, uid, nowpoint)
     if need_send:
-        await bot.send_group_msg(group_id=int(gid), message=msg)
+        # 入站图片的 url 常为空、file 只剩纯哈希，原样回发会被 llbot 判成
+        # "不支持的文件类型: 2"。改用本地原图缓存字节重建图片段后再发。
+        dropped = 0
+        try:
+            repeat_msg, dropped = await build_repeat_message(
+                bot, gid, message.message_id, msg, timestamp=int(message.time))
+        except Exception as exc:  # noqa: BLE001 - 兜底：绝不因重建失败丢复读
+            logger.warning(f"复读消息重建失败，回退原 payload: {type(exc).__name__}: {exc}")
+            repeat_msg = msg
+        if len(repeat_msg) == 0:
+            logger.warning(f"复读消息已无可发送内容（{dropped} 张图片原字节均不可用），跳过本次发送")
+        else:
+            try:
+                await bot.send_group_msg(group_id=int(gid), message=repeat_msg)
+            except (ActionFailed, NetworkError) as exc:  # 复读失败不再冒泡成 ERROR 告警
+                logger.warning(f"复读消息发送失败，已跳过: {type(exc).__name__}: {exc}")
         if issb:
             await db.add_point(f"group_{gid}_{whosb}", 0)
             tm = await db.get_zero_point(f"group_{gid}_{whosb}")

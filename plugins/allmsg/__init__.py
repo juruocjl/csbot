@@ -38,6 +38,7 @@ import asyncio
 import base64
 import math
 import os
+import re
 from io import BytesIO
 from datetime import date, datetime, timedelta
 import matplotlib
@@ -333,6 +334,129 @@ async def get_image(file: str, url: str, bot: Bot | None = None) -> bytes:
     if last_error is not None:
         raise ValueError(f"image download failed: {last_error}") from last_error
     raise ValueError("image has no accessible bytes or URL")
+
+
+_REPEAT_IMAGE_MAX_BYTES = 32 * 1024**2
+_IMAGE_HASH_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
+def _needs_repeat_image_rebuild(data) -> bool:
+    """入站图片段能否原样回发：能则 False，需要换成本地原图字节则 True。
+
+    现场 ``llbot:18332`` 的 ``uri2local`` 只认本地绝对路径 / URL / base64；
+    入站 ``url`` 为空、``file`` 只剩纯哈希文件名时会被判成
+    ``不支持的文件类型: 2`` -> ``ActionFailed``。已有可用公网 URL（含 rkey）、
+    base64 内联字节或真实存在的本地绝对路径都保持原样。
+    """
+    if not isinstance(data, dict):
+        return False
+    file = str(data.get("file") or data.get("path") or "")
+    url = str(data.get("url") or "")
+    if url.startswith(("http://", "https://")) and not _url_needs_rkey(url):
+        return False
+    if file.startswith(("base64://", "http://", "https://", "file://")):
+        return False
+    if file and os.path.isabs(file) and os.path.isfile(file):
+        return False
+    return True
+
+
+async def _archived_repeat_images(record_id: int) -> list[bytes | None]:
+    """按 ``imagev2`` 顺序取归档原图字节；缺失/淘汰的位置写 ``None``。
+
+    归档的 ``full/<hash>.png`` 保留入站原始字节（GIF 不会被缩略图覆盖），因此
+    复读动图能原样保留；读不到时返回 ``None`` 交给 OneBot 回传兜底。
+    """
+    if not record_id or record_id <= 0:
+        return []
+    data = await db.get_groupmsg_data(record_id)
+    if not data:
+        return []
+    try:
+        msglist = msgpack.loads(data)
+    except Exception as exc:  # noqa: BLE001 - 归档损坏时按无缓存处理
+        logger.warning(f"复读原图归档解析失败: {type(exc).__name__}")
+        return []
+    try:
+        cache = media_cache()
+    except Exception as exc:  # noqa: BLE001 - 缓存不可用时退回 OneBot 回传
+        logger.warning(f"原图缓存不可用: {type(exc).__name__}")
+        return []
+    images: list[bytes | None] = []
+    for seg in msglist:
+        if not (isinstance(seg, (list, tuple)) and seg and seg[0] == "imagev2"):
+            continue
+        digest = str(seg[1]) if len(seg) > 1 else ""
+        content: bytes | None = None
+        if _IMAGE_HASH_RE.match(digest):
+            try:
+                with cache.lease(digest) as path:
+                    if path.stat().st_size <= _REPEAT_IMAGE_MAX_BYTES:
+                        content = await asyncio.to_thread(path.read_bytes)
+            except Exception as exc:  # noqa: BLE001 - 淘汰/丢失都回退 OneBot
+                logger.warning(f"复读原图缓存读取失败: {type(exc).__name__}")
+        images.append(content)
+    return images
+
+
+async def build_repeat_message(bot: Bot, group_id: str, message_id: int,
+                               message: Message,
+                               timestamp: int | None = None) -> tuple[Message, int]:
+    """把待复读的入站消息改写成可安全回发的 payload。
+
+    每个不可原样回发的 ``image`` 段优先使用本地原图缓存里的原始字节，其次才走
+    ``get_image`` 的 OneBot 原图回传；两条路都拿不到时跳过该图并记 warning，
+    绝不让 ``ActionFailed`` 冒到 matcher 层。返回 ``(payload, dropped)``，
+    ``dropped`` 是被跳过的图片数。
+    """
+    # 纯文本复读占绝大多数：没有需要换字节的图片段时直接原样返回，不查库。
+    if not any(
+        getattr(seg, "type", None) == "image"
+        and _needs_repeat_image_rebuild(getattr(seg, "data", None) or {})
+        for seg in message
+    ):
+        return message, 0
+    try:
+        record_id = await db.get_id_by_mid(
+            message_id, str(group_id), timestamp=timestamp)
+    except Exception as exc:  # noqa: BLE001 - 查不到归档只影响缓存优先
+        logger.warning(f"复读消息归档定位失败: {type(exc).__name__}")
+        record_id = -1
+    try:
+        archived = await _archived_repeat_images(record_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"复读原图缓存查询失败: {type(exc).__name__}")
+        archived = []
+    rebuilt = Message()
+    dropped = 0
+    image_index = 0
+    for seg in message:
+        if getattr(seg, "type", None) != "image":
+            rebuilt.append(seg)
+            continue
+        data = getattr(seg, "data", None) or {}
+        slot = archived[image_index] if image_index < len(archived) else None
+        image_index += 1
+        if not _needs_repeat_image_rebuild(data):
+            rebuilt.append(seg)
+            continue
+        content = slot
+        if not content:
+            try:
+                content = await get_image(
+                    str(data.get("file") or data.get("path") or ""),
+                    str(data.get("url") or ""), bot=bot)
+            except Exception as exc:  # noqa: BLE001 - 拿不到就跳过，绝不阻断复读
+                logger.warning(f"复读图片 OneBot 回传失败: {type(exc).__name__}: {exc}")
+                content = None
+        if not content:
+            dropped += 1
+            logger.warning("复读图片既无本地原图缓存也无入站字节，已跳过该图")
+            continue
+        rebuilt.append(MessageSegment.image(content))
+    if dropped:
+        logger.info(f"复读消息重建完成: 保留 {len(rebuilt)} 段，跳过 {dropped} 张不可用图片")
+    return rebuilt, dropped
 
 
 def _image_payload(data) -> dict | None:
