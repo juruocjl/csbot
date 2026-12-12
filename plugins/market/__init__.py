@@ -48,11 +48,20 @@ driver = get_driver()
 
 CSQAQ_API_BASE = "https://api.csqaq.com"
 CSQAQ_BIND_LOCAL_IP_URL = CSQAQ_API_BASE + "/api/v1/sys/bind_local_ip"
+# api.csqaq.com 的 Nginx 侧限制 1 QPS：业务请求与 bind_local_ip 共用同一出口，
+# 因此所有请求（含 429 重试）统一走 _throttle_csqaq()，保证相邻请求起始间隔不小于该值。
+CSQAQ_MIN_REQUEST_INTERVAL = 1.2
+# 命中 HTTP 429 后的退避时间与最大重试次数（不含首次请求），避免无限重试。
+CSQAQ_429_BACKOFF = 1.2
+CSQAQ_429_MAX_RETRIES = 1
 # 自动重绑最短冷却：上游连续报“IP不符”或并发请求时不反复刷 bind_local_ip。
 CSQAQ_REBIND_COOLDOWN = 30.0
 # 仅记录“自动重绑”的最近一次时间；启动阶段的强制绑定不占用冷却。
 _last_auto_bind_at: float | None = None
 _bind_lock = asyncio.Lock()
+# 全局限流状态：所有对 api.csqaq.com 的请求共享最近一次请求的起始时间。
+_last_csqaq_request_at: float | None = None
+_csqaq_throttle_lock = asyncio.Lock()
 
 
 def _is_csqaq_ip_mismatch(payload: object) -> bool:
@@ -66,13 +75,91 @@ def _is_csqaq_ip_mismatch(payload: object) -> bool:
     return "ip不符" in compact or ("ip" in compact and ("绑定" in msg or "不符" in msg))
 
 
+async def _throttle_csqaq() -> None:
+    """保证 api.csqaq.com 相邻请求起始间隔不小于 ``CSQAQ_MIN_REQUEST_INTERVAL``。
+
+    Nginx 侧对同一出口限制 1 QPS，业务请求、bind_local_ip 与 429 重试必须共用
+    同一节流状态，否则 401 之后立即重绑会直接撞 429。
+    """
+    global _last_csqaq_request_at
+    async with _csqaq_throttle_lock:
+        if _last_csqaq_request_at is not None:
+            wait = CSQAQ_MIN_REQUEST_INTERVAL - (
+                time.monotonic() - _last_csqaq_request_at
+            )
+            if wait > 0:
+                await asyncio.sleep(wait)
+        _last_csqaq_request_at = time.monotonic()
+
+
+def _decode_csqaq_body(status: int, raw: str) -> tuple[dict, bool]:
+    """安全解析响应体，返回 ``(载荷, 是否为合法 JSON 对象)``。
+
+    HTML（429/502 等）或空体不再让 ``res.json()`` 抛 ``JSONDecodeError``，
+    而是返回带 HTTP 状态码的可观测载荷，由调用方记录清晰日志。
+    """
+    text = (raw or "").strip()
+    if text:
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            payload = None
+        else:
+            if isinstance(payload, dict):
+                return payload, True
+            return {
+                "code": status,
+                "msg": f"HTTP {status} 响应不是 JSON 对象: {text[:200]}",
+            }, False
+        return {
+            "code": status,
+            "msg": f"HTTP {status} 非 JSON 响应: {text[:200]}",
+        }, False
+    return {"code": status, "msg": f"HTTP {status} 空响应"}, False
+
+
+async def _csqaq_send_once(method: str, url: str, **kwargs) -> tuple[int, dict, bool]:
+    """单次调用 api.csqaq.com（已节流），返回 (HTTP 状态码, 载荷, 是否合法 JSON)。"""
+    await _throttle_csqaq()
+    async with get_session().request(method, url, headers=headers, **kwargs) as res:
+        status = res.status
+        raw = await res.text()
+    payload, parsed = _decode_csqaq_body(status, raw)
+    return status, payload, parsed
+
+
+async def _csqaq_send(method: str, url: str, **kwargs) -> tuple[int, dict]:
+    """调用 api.csqaq.com，429 时退避后有限重试，并安全处理非 JSON 响应。"""
+    max_attempts = CSQAQ_429_MAX_RETRIES + 1
+    for attempt in range(1, max_attempts + 1):
+        status, payload, parsed = await _csqaq_send_once(method, url, **kwargs)
+        if status == 429 and attempt < max_attempts:
+            logger.warning(
+                f"csqaq 触发 429 限流(HTTP {status})，{CSQAQ_429_BACKOFF:.1f}s 后重试 "
+                f"{attempt}/{CSQAQ_429_MAX_RETRIES}: {method} {url}"
+            )
+            await asyncio.sleep(CSQAQ_429_BACKOFF)
+            continue
+        if not parsed:
+            logger.error(
+                f"csqaq 响应无法解析为 JSON: {method} {url} HTTP {status} "
+                f"msg={payload.get('msg')}"
+            )
+        if status == 429:
+            logger.error(
+                f"csqaq 429 限流重试 {CSQAQ_429_MAX_RETRIES} 次后仍失败: {method} {url}"
+            )
+        return status, payload
+    return status, payload
+
+
 async def bind_csqaq_local_ip(*, force: bool = True) -> bool:
     """用与所有业务请求完全相同的 ``get_session()`` 重新绑定 csqaq 出口 IP。
 
     旧实现走 ``requests``（默认 ``trust_env=True``，会继承代理环境变量），
     与 aiohttp 业务请求不是同一条出口，导致绑定 IP 与请求 IP 不一致。
     ``force=False`` 时受 ``CSQAQ_REBIND_COOLDOWN`` 冷却保护并串行化，
-    返回是否绑定成功。
+    返回是否绑定成功。绑定请求同样受 1 QPS 节流与 429 退避保护。
     """
     global _last_auto_bind_at
     async with _bind_lock:
@@ -89,33 +176,22 @@ async def bind_csqaq_local_ip(*, force: bool = True) -> bool:
         if not force:
             _last_auto_bind_at = now
         try:
-            async with get_session().post(
-                CSQAQ_BIND_LOCAL_IP_URL, headers=headers, timeout=10
-            ) as res:
-                data = await res.json(content_type=None)
-        except Exception as exc:  # 网络/解析异常只记日志，不冒泡打断业务
+            status, data = await _csqaq_send(
+                "POST", CSQAQ_BIND_LOCAL_IP_URL, timeout=10
+            )
+        except Exception as exc:  # 网络异常只记日志，不冒泡打断业务
             logger.error(f"Bind csqaq api fail via shared session: {exc}")
             return False
     if isinstance(data, dict) and data.get("code") == 200:
         logger.info("Bind csqaq api success via shared aiohttp session")
         return True
     code_val = data.get("code") if isinstance(data, dict) else "invalid-response"
-    logger.error(f"Bind csqaq api fail via shared session: code={code_val}")
+    msg = data.get("msg") if isinstance(data, dict) else data
+    logger.error(
+        f"Bind csqaq api fail via shared session: HTTP {status} "
+        f"code={code_val} msg={msg}"
+    )
     return False
-
-
-async def _csqaq_send(method: str, url: str, **kwargs) -> tuple[int, dict]:
-    """单次调用 api.csqaq.com，返回 (HTTP 状态码, JSON 载荷)。"""
-    async with get_session().request(method, url, headers=headers, **kwargs) as res:
-        status = res.status
-        try:
-            payload = await res.json(content_type=None)
-        except Exception:
-            text = (await res.text())[:300]
-            payload = {"code": status, "msg": f"HTTP {status} {text}".strip()}
-    if not isinstance(payload, dict):
-        payload = {"code": status, "msg": str(payload)[:300]}
-    return status, payload
 
 
 async def _csqaq_request(method: str, url: str, **kwargs) -> dict:
