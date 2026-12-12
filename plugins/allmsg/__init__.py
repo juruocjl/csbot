@@ -272,7 +272,12 @@ def _lookup_inbound_media(media_id: str):
 
 
 async def _get_image_via_onebot(bot: Bot, file: str) -> bytes:
-    """llbot 已把原图落到本机时，优先按 media_id 内存直读，回退 base64。"""
+    """llbot 已把原图落到本机时，优先按 media_id 内存直读，回退 base64/本地路径。
+
+    现场大图（>256 KiB）的 HTTPS 直推在 15s 超时后，llbot 会故意不回 base64
+    （避免撑爆 WS 心跳），只在响应 ``file`` 里给出本机原图绝对路径。csbot 与
+    llbot 同机时直接读盘，避免 7 MiB 大图归档失败。
+    """
     result = await bot.call_api("get_image", file=file)
     if not isinstance(result, dict):
         raise ValueError("OneBot get_image returned no data")
@@ -289,16 +294,25 @@ async def _get_image_via_onebot(bot: Bot, file: str) -> bytes:
             return content
         logger.warning("llbot get_image media_id 未命中或已过期，尝试兼容回退")
     encoded = result.get("base64")
-    if not encoded:
-        raise ValueError("OneBot get_image returned no base64")
-    if encoded.startswith("data:"):
-        encoded = encoded.split(",", 1)[-1]
-    if len(encoded) > limit * 4 // 3 + 32:
-        raise ValueError("image exceeds download limit")
-    content = base64.b64decode(encoded, validate=True)
-    if not content:
-        raise ValueError("image has no accessible bytes")
-    return content
+    if encoded:
+        if encoded.startswith("data:"):
+            encoded = encoded.split(",", 1)[-1]
+        if len(encoded) > limit * 4 // 3 + 32:
+            raise ValueError("image exceeds download limit")
+        content = base64.b64decode(encoded, validate=True)
+        if not content:
+            raise ValueError("image has no accessible bytes")
+        return content
+    try:
+        from .inbound_image_repair import local_path_bytes as _local_path_bytes
+        local = await asyncio.to_thread(
+            _local_path_bytes, result.get("file"), limit=limit
+        )
+    except Exception:  # noqa: BLE001 - 本地路径不可用时保持原有报错
+        local = None
+    if local:
+        return local
+    raise ValueError("OneBot get_image returned no base64")
 
 
 async def get_image(file: str, url: str, bot: Bot | None = None) -> bytes:

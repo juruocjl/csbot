@@ -23,8 +23,11 @@ base64 file”的 image 段做补全：
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import os
 import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -221,8 +224,42 @@ def _base64_payload(file: str) -> bytes | None:
     return data
 
 
+def local_path_bytes(path, *, limit: int = MAX_IMAGE_BYTES) -> bytes | None:
+    """读取 OneBot ``get_image`` 回传的本机原图绝对路径。
+
+    现场 ``llbot`` 已把原图落到本机 ``nt_data/Pic``，但 HTTPS 直推超过 15s
+    超时、原图又大于 WS 内联阈值（256 KiB）时，响应只带 ``file`` 本地绝对
+    路径，没有 ``media_id``/``base64``/``url``。csbot 与 llbot 同机时可直接
+    读盘，避免 7 MiB 大图被误判成“无可用字节”。
+
+    只接受绝对路径的普通文件，大小上限与其它取图路径一致；任何异常返回
+    ``None``，由调用方继续回退 base64/URL。路径来自可信的本机 llbot，且
+    后续 ``remember_image`` 会按魔数校验图片格式。
+    """
+    text = str(path or "").strip()
+    if not text or len(text) > 4096 or not os.path.isabs(text):
+        return None
+    try:
+        info = os.stat(text)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > limit:
+        return None
+    try:
+        with open(text, "rb") as handle:
+            data = handle.read(limit + 1)
+    except (OSError, ValueError):
+        return None
+    if not data or len(data) > limit:
+        return None
+    return data
+
+
 async def _fetch_via_get_image(bot, file: str):
-    """返回 ``bytes`` 或可直接使用的公网 ``str`` URL；失败抛异常。"""
+    """返回 ``bytes`` 或可直接使用的公网 ``str`` URL；失败抛异常。
+
+    大图直推超时时 llbot 只回 ``file`` 本地绝对路径，这里按需直接读盘。
+    """
     result = await bot.call_api("get_image", file=file)
     if not isinstance(result, dict):
         raise ValueError("OneBot get_image returned no data")
@@ -246,6 +283,11 @@ async def _fetch_via_get_image(bot, file: str):
             if len(content) > MAX_IMAGE_BYTES:
                 raise ValueError("image exceeds download limit")
             return content
+    local = await asyncio.to_thread(
+        local_path_bytes, result.get("file"), limit=MAX_IMAGE_BYTES
+    )
+    if local:
+        return local
     url = result.get("url")
     if isinstance(url, str) and _url_usable(url):
         return url

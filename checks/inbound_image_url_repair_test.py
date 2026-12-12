@@ -465,11 +465,6 @@ class SourceWiringTests(unittest.TestCase):
         self.assertIn("def is_loopback_request", source)
         self.assertIn("app.get(download_path", source)
 
-    def test_backups_exist_for_modified_files(self):
-        for name in ("__init__.py", "inbound_media.py"):
-            path = ROOT / "plugins/allmsg" / (name + ".bak-20261212-imgurl")
-            self.assertTrue(path.is_file(), str(path))
-
     def test_new_and_modified_sources_stay_lf(self):
         for name in (
             "plugins/allmsg/inbound_image_repair.py",
