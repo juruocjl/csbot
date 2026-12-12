@@ -132,7 +132,12 @@ async def refresh_watch_list(force: bool = False) -> None:
             await _save_int(POLL_COOLDOWN_KEY, now_ts + RATE_LIMIT_COOLDOWN_SECONDS)
         await _save_int(DISCOVERY_FAILURES_KEY, failures)
         await _save_int(NEXT_REFRESH_KEY, now_ts + delay)
-        logger.warning(f"刷新赛事监视列表失败，{delay} 秒后重试: {exc}")
+        # 5E 上游持续故障会让赛事监视整体停摆；403/429 属于正常限流退避，
+        # 保持 warning 避免误报，其余异常升格 ERROR 触发 Matrix 告警。
+        if getattr(exc, "status", None) in (403, 429):
+            logger.warning(f"刷新赛事监视列表失败，{delay} 秒后重试: {exc}")
+        else:
+            logger.error(f"刷新赛事监视列表失败，{delay} 秒后重试: {exc}")
         return
 
     event_ids = [event.event_id for event in selected]

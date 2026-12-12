@@ -139,7 +139,9 @@ async def steam_guard_handle(bot: Bot, event: GroupMessageEvent) -> None:
     try:
         monitor_steamids = await _get_monitor_steamids()
     except Exception as exc:
-        logger.warning(f"steam_guard fetch monitor failed: {exc}")
+        # Steam Monitor 不可用会让校验静默跳过（等于守卫失效），属于上游/
+        # 本机服务故障，升格 ERROR 触发告警而不是只留 warning。
+        logger.error(f"steam_guard fetch monitor failed: {exc}")
         return
 
     if steam_id not in monitor_steamids:

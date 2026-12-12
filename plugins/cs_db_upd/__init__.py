@@ -1226,4 +1226,6 @@ async def probe_season_job():
     try:
         await db.probe_active_season()
     except Exception as exc:
-        logger.warning(f"[auto-season] 定时探测失败，下一轮重试: {exc}")
+        # 后台定时探测失败说明 5E/数据库上游异常，赛季可能无法自动切换；
+        # 仅 6 小时一次，升格 ERROR 触发告警而不会造成刷屏。
+        logger.error(f"[auto-season] 定时探测失败，下一轮重试: {exc}")

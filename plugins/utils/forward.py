@@ -221,7 +221,9 @@ async def send_long_group_text(bot, group_id: str | int, text: str, *, title: st
     try:
         result = await send_group_forward_nodes(bot, group_id, nodes, title=title, preview_texts=previews)
     except Exception as exc:
-        logger.warning(f"合并转发发送失败，回退直发: {exc}")
+        # 合并转发失败属于 QQ/OneBot 上游故障（内容仍会回退直发），不能只留
+        # warning 被静默吞掉；升格 ERROR 以触发运行时 Matrix 告警 Sink。
+        logger.error(f"合并转发发送失败，回退直发: {exc}")
         return False, None
     return True, result
 
