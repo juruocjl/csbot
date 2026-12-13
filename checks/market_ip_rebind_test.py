@@ -224,7 +224,7 @@ def _stub_plugins():
     utils.async_session_factory = None
     utils.get_session = lambda: None
     utils.path_to_file_url = lambda path: Path(path).as_uri()
-    utils.screenshot_html_to_png = AsyncMock()
+    utils.screenshot_html_content_to_png = AsyncMock()
     sys.modules["plugins.utils"] = utils
 
     models = types.ModuleType("plugins.models")

@@ -5,8 +5,11 @@ from nonebot import logger
 from nonebot import require
 
 from typing import overload
+from collections.abc import Iterator
 import base64
+import contextlib
 from io import BytesIO
+import tempfile
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 import datetime
 import time
@@ -171,6 +174,48 @@ def path_to_file_url(path: str | Path) -> str:
     browser accepts; ``Path.as_uri()`` yields ``file:///C:/...``.
     """
     return Path(path).resolve().as_uri()
+
+
+@contextlib.contextmanager
+def temp_html_file(
+    html: str, *, suffix: str = ".html", encoding: str = "utf-8",
+) -> Iterator[Path]:
+    """把 HTML 写进一个浏览器可读的临时文件，退出时一定删除。
+
+    Windows 的 ``tempfile.NamedTemporaryFile`` 在 ``with`` 块内持有独占删除句柄，
+    外部进程（Chromium/pyppeteer）读取 ``file:///.../tmp*.html`` 会被系统拒绝，
+    直接抛 ``pyppeteer.errors.PageError: net::ERR_FAILED``。这里改用
+    ``delete=False`` 写完后立刻 ``close()`` 释放共享锁，再交由调用方截图，最后在
+    ``finally`` 中 ``unlink`` 兜底，正常退出与异常退出都不会残留临时文件。
+    """
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding=encoding, suffix=suffix, delete=False,
+    )
+    path = Path(handle.name)
+    try:
+        try:
+            handle.write(html)
+            handle.flush()
+        finally:
+            # 必须在外层进程读取前关闭：Windows 上句柄不关，浏览器就打不开。
+            handle.close()
+        yield path
+    finally:
+        handle.close()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:  # 删除失败不能掩盖截图本身的异常
+            logger.warning(f"临时 HTML 清理失败: {path}, {type(exc).__name__}: {exc}")
+
+
+async def screenshot_html_content_to_png(html: str, width: int, height: int, **kwargs):
+    """把 HTML 字符串直接渲染成 PNG（内部走 ``temp_html_file`` 安全临时文件）。
+
+    其余关键字参数（``archive_title`` / ``archive_source`` / ``archive_snapshot``
+    等）原样透传给 ``screenshot_html_to_png``，返回值语义完全一致。
+    """
+    with temp_html_file(html) as html_path:
+        return await screenshot_html_to_png(path_to_file_url(html_path), width, height, **kwargs)
 
 
 # 完美/CDN 头像对无 Referer、无 UA 的请求会返回 403 HTML，导致 Pillow 无法识别。

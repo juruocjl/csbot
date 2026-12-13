@@ -15,7 +15,6 @@ import time
 import asyncio
 import os
 from pathlib import Path
-import tempfile
 
 from .config import Config
 
@@ -24,7 +23,7 @@ scheduler = require("nonebot_plugin_apscheduler").scheduler
 require("utils")
 from ..utils import goods_dir
 from ..utils import async_session_factory
-from ..utils import get_session, path_to_file_url, screenshot_html_to_png
+from ..utils import get_session, path_to_file_url, screenshot_html_content_to_png
 
 require("models")
 from ..models import GoodsInfo, MemberGoods
@@ -372,11 +371,13 @@ async def get_baojia_image(title: str = "当前底价"):
             temp_html = temp_html.replace("_7DP_", "无数据")
         html += temp_html
     html += market_content[2]
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix=".html") as temp_file:
-        temp_file.write(html)
-        temp_file.flush()
-        img = await screenshot_html_to_png(path_to_file_url(temp_file.name), 850, 120 + len(data) * 60, archive_title='市场报价 '+title,
-            archive_snapshot={'rows': data})
+    # 临时 HTML 由 temp_html_file 写入并立刻释放 Windows 共享锁，否则 Chromium
+    # 读 file:// 会 net::ERR_FAILED（12-12/12-13 10:00 send_baojia 报错根因）。
+    img = await screenshot_html_content_to_png(
+        html, 850, 120 + len(data) * 60,
+        archive_title='市场报价 ' + title,
+        archive_snapshot={'rows': data},
+    )
     return img
 
 @baojia.handle()

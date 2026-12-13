@@ -58,7 +58,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         node=next(n for n in ast.parse(path.read_text()).body if isinstance(n,ast.AsyncFunctionDef) and n.name=='gen_teammate_image')
         capture=AsyncMock(return_value='pixels')
         env=dict(tempfile=tempfile,normalize=normalize,avatar_dir=Path('/synthetic'),path_to_file_url=str,
-                 teammate_content=['start','_title_ _avatar_ _name_ _content_','end'],screenshot_html_to_png=capture)
+                 teammate_content=['start','_title_ _avatar_ _name_ _content_','end'],screenshot_html_content_to_png=capture)
         exec(compile(ast.Module(body=[node],type_ignores=[]),str(path),'exec'),env)
         await env['gen_teammate_image']('subject','本赛季',[('首项','s1','同名','1'),('末项','s2','同名','2')],archive_data=[])
         self.assertEqual(capture.call_args.kwargs['archive_source']['steamid'],'subject')

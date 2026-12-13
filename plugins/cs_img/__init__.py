@@ -4,14 +4,13 @@ from nonebot import require
 
 require("utils")
 from ..utils import avatar_dir
-from ..utils import output, path_to_file_url, screenshot_html_to_png, ensure_avatar
+from ..utils import output, path_to_file_url, screenshot_html_content_to_png, ensure_avatar
 
 require("cs_db_val")
 from ..cs_db_val import MatchStatsPW, SteamBaseInfo, SteamDetailInfo, MatchStatsPWExtra
 
 import os
 from pathlib import Path
-import tempfile
 from io import BytesIO
 from unicodedata import normalize
 import datetime
@@ -151,11 +150,11 @@ async def gen_rank_image2(datas: list[tuple[str, tuple[float, int]]], min_value:
     html = html.replace("_AVGPOS_", f"{round(score * 500) + 98}")
     html = html.replace("_AVGLEN_", f"{round(len(datas) * 90) + 40}")
     html = html.replace("_TITLE_", title)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix=".html") as temp_file:
-        temp_file.write(html)
-        temp_file.flush()
-        img = await screenshot_html_to_png(path_to_file_url(temp_file.name), 850, 200 + len(datas) * 90, archive_title=title,
-            archive_snapshot={'rows': datas, 'min_value': min_value, 'max_value': max_value, 'format': format})
+    img = await screenshot_html_content_to_png(
+        html, 850, 200 + len(datas) * 90,
+        archive_title=title,
+        archive_snapshot={'rows': datas, 'min_value': min_value, 'max_value': max_value, 'format': format},
+    )
     return img
 
 async def gen_matches_image(datas: list[MatchStatsPW], data_extra: list[MatchStatsPWExtra | None], steamid: str, name: str):
@@ -203,11 +202,12 @@ async def gen_matches_image(datas: list[MatchStatsPW], data_extra: list[MatchSta
         html += temp_html
     html += matches_content[2]
 
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix=".html") as temp_file:
-        temp_file.write(html)
-        temp_file.flush()
-        img = await screenshot_html_to_png(path_to_file_url(temp_file.name), 570, 100 + len(datas) * 80, archive_title='比赛记录', archive_source={'steamid': steamid, 'match_ids': [m.mid for m in datas]},
-            archive_snapshot={'steamid': steamid, 'name': name, 'matches': datas, 'extra': data_extra})
+    img = await screenshot_html_content_to_png(
+        html, 570, 100 + len(datas) * 80,
+        archive_title='比赛记录',
+        archive_source={'steamid': steamid, 'match_ids': [m.mid for m in datas]},
+        archive_snapshot={'steamid': steamid, 'name': name, 'matches': datas, 'extra': data_extra},
+    )
     return img
 
 async def gen_stats_image(baseinfo: SteamBaseInfo, detailinfo: SteamDetailInfo):
@@ -257,11 +257,12 @@ async def gen_stats_image(baseinfo: SteamBaseInfo, detailinfo: SteamDetailInfo):
     html = html.replace("_COLOR_", color)
     html = html.replace("_ARC_", f"{226.2 * (1 - arc)}")
     html = html.replace("_POOL_", pool)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix=".html") as temp_file:
-        temp_file.write(html)
-        temp_file.flush()
-        img = await screenshot_html_to_png(path_to_file_url(temp_file.name), 480, 700, archive_title='玩家战绩', archive_source={'steamid': baseinfo.steamid},
-            archive_snapshot={'base': baseinfo, 'detail': detailinfo})
+    img = await screenshot_html_content_to_png(
+        html, 480, 700,
+        archive_title='玩家战绩',
+        archive_source={'steamid': baseinfo.steamid},
+        archive_snapshot={'base': baseinfo, 'detail': detailinfo},
+    )
     return img
 
 async def gen_teammate_image(steamid: str, timetype: str, data: list[tuple[str, str, str, str]], *, archive_data=None):
@@ -283,11 +284,12 @@ async def gen_teammate_image(steamid: str, timetype: str, data: list[tuple[str, 
     html += teammate_content[2]
 
 
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix=".html") as temp_file:
-        temp_file.write(html)
-        temp_file.flush()
-        img = await screenshot_html_to_png(path_to_file_url(temp_file.name), 480, 60 + 105 * len(data), archive_title='队友统计', archive_source={'steamid': steamid, 'time_range': timetype},
-            archive_snapshot={'rows': data, 'statistics': archive_data})
+    img = await screenshot_html_content_to_png(
+        html, 480, 60 + 105 * len(data),
+        archive_title='队友统计',
+        archive_source={'steamid': steamid, 'time_range': timetype},
+        archive_snapshot={'rows': data, 'statistics': archive_data},
+    )
     return img
 
 def red_to_green_color(score):
