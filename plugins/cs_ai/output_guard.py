@@ -66,6 +66,69 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SAFE_UNDERSCORE_EMPHASIS = re.compile(r"[^\x00-\x7f]|[\s，。！？；：、（）《》「」,.;:!?()\[\]\"'“”‘’—-]")
 
 
+# Markdown 管道表格：表头行 + 紧随其后的对齐分隔行（`|---|---|` / `|:---:|`）。
+_TABLE_SEPARATOR = re.compile(
+    r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$"
+)
+
+
+def _split_table_row(line: str) -> list[str]:
+    value = line.strip()
+    if value.startswith("|"):
+        value = value[1:]
+    if value.endswith("|"):
+        value = value[:-1]
+    return [cell.strip() for cell in value.split("|")]
+
+
+def _normalize_markdown_tables(text: str) -> str:
+    """把标准 Markdown 管道表格压成 QQ 可读的纯文本，普通单行 `|` 不动。"""
+    lines = text.split("\n")
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        if (
+            "|" in header
+            and index + 1 < len(lines)
+            and _TABLE_SEPARATOR.match(lines[index + 1])
+        ):
+            headers = [cell for cell in _split_table_row(header) if cell]
+            rows: list[list[str]] = []
+            cursor = index + 2
+            while cursor < len(lines):
+                row = lines[cursor]
+                if not row.strip() or "|" not in row:
+                    break
+                if _TABLE_SEPARATOR.match(row):
+                    cursor += 1
+                    continue
+                rows.append(_split_table_row(row))
+                cursor += 1
+            if not rows:
+                if headers:
+                    output.append(" / ".join(headers))
+            else:
+                for row in rows:
+                    if len(row) == len(headers):
+                        pairs = [
+                            f"{headers[position]}：{cell}"
+                            for position, cell in enumerate(row)
+                            if cell
+                        ]
+                        if pairs:
+                            output.append("；".join(pairs))
+                        continue
+                    cells = [cell for cell in row if cell]
+                    if cells:
+                        output.append(" / ".join(cells))
+            index = cursor
+            continue
+        output.append(header)
+        index += 1
+    return "\n".join(output)
+
+
 def _strip_emphasis(normalized: str) -> str:
     normalized = _EMPHASIS_BOLD.sub(r"\1", normalized)
     normalized = _EMPHASIS_STRIKE.sub(r"\1", normalized)
@@ -84,6 +147,7 @@ def _strip_emphasis(normalized: str) -> str:
 def normalize_qq_plain_text(text: str) -> str:
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     normalized = re.sub(r"```[^\n]*\n?", "", normalized)
+    normalized = _normalize_markdown_tables(normalized)
     normalized = re.sub(r"`([^`\n]+)`", r"\1", normalized)
     normalized = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", normalized)
     normalized = re.sub(r"https?://\S+", "[链接已省略]", normalized)

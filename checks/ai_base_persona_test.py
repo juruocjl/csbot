@@ -88,8 +88,9 @@ CORE_MARKERS = (
 # SHA-256 of ``build_system_prompt("fish")`` as checked in at HEAD.  Any prompt
 # edit must be reviewed and this pin updated deliberately; the source-snapshot
 # sentence now describes the full Git HEAD export instead of a 15-file allowlist
-# (2026-12-06), so the pin moved with that reviewed change.
-FISH_PROMPT_SHA256 = "cac4f1d674c85a907fd86fcb651c6080115f2a51073548c67775dda07e489492"
+# (2026-12-06), so the pin moved with that reviewed change.  It moved again for
+# the QQ plain-text rule plus the get/generate → send_image decoupling.
+FISH_PROMPT_SHA256 = "3626e7ab94831e472afeee7785a986f6826ffac65fc227379ceda5ba572ff54e"
 
 
 class AliasTest(unittest.TestCase):
@@ -282,6 +283,24 @@ class PromptTest(unittest.TestCase):
                 for marker in CORE_MARKERS:
                     self.assertIn(marker, prompt)
                 self.assertGreater(len(prompt), 5000)
+
+    def test_both_prompts_carry_qq_plain_text_and_send_image_decoupling(self) -> None:
+        for mode in ("fish", "dragon"):
+            with self.subTest(mode=mode):
+                prompt = persona_module.build_system_prompt(mode)
+                self.assertIn(
+                    "QQ 聊天回复使用纯文本，不输出 Markdown 语法（如表格、加粗、标题、"
+                    "代码块、分隔线等），多条信息用简洁分行或编号列表。",
+                    prompt,
+                )
+                # 获取/生图 与 发送 分离：生成只落盘，发送统一走 send_image。
+                self.assertIn("不会自动发送", prompt)
+                self.assertIn("delivered: false", prompt)
+                self.assertIn("需要把任意图片发给用户时统一调用 send_image", prompt)
+                self.assertIn("send_image 支持一次发 1~10 张", prompt)
+                self.assertIn("未调用 send_image 成功不得声称已发出", prompt)
+                self.assertNotIn("delivered: true", prompt)
+                self.assertNotIn("无需在正文贴本地路径", prompt)
 
     def test_runner_system_prompt_stays_the_fish_prompt(self) -> None:
         self.assertEqual(runner.SYSTEM_PROMPT, persona_module.build_system_prompt("fish"))

@@ -814,17 +814,23 @@ def resolve_authorized_image_paths(
     *,
     workspace: Path | None = None,
     allowed_image_paths: set[str | Path] | frozenset[str | Path] | None = None,
+    max_items: int = MAX_REFERENCE_IMAGES,
 ) -> list[Path]:
     """Resolve reference images strictly inside this turn's authorized set.
 
     Fail-closed: an empty/absent whitelist authorizes nothing, so a caller that
     forgets to pass the turn's paths can never read an arbitrary local file.
+
+    ``max_items`` keeps the ``generate_image`` reference cap at 8 while letting
+    ``send_image`` authorize up to its own 10-image send budget.
     """
+    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items < 1:
+        raise ValueError("max_items must be a positive integer")
     if not isinstance(image_paths, (list, tuple)):
         raise ValueError("image_paths must be a list of authorized local image paths")
-    if len(image_paths) > MAX_REFERENCE_IMAGES:
+    if len(image_paths) > max_items:
         raise ValueError(
-            f"at most {MAX_REFERENCE_IMAGES} reference images are supported per call"
+            f"at most {max_items} reference images are supported per call"
         )
     if not image_paths:
         return []
@@ -1067,7 +1073,10 @@ async def generate_openai_image(
 
     result = {
         "ok": True,
-        "delivered": True,
+        # Generation only writes the file locally: delivery is a separate,
+        # explicit `send_image` call so the model never claims an image was
+        # sent before the host actually delivered it.
+        "delivered": False,
         "model": effective_model,
         "mode": "edit" if prepared_refs else "generate",
         "reference_count": len(prepared_refs),

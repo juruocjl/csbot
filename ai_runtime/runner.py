@@ -21,6 +21,7 @@ from .persona import TURN_STYLE_HINTS, build_system_prompt, resolve_base_persona
 from .source import source_snapshot
 from .usage import normalize_dsh_usage
 from .browser_fetch import fetch_page_with_browser
+from .image_send import MAX_SEND_IMAGES_PER_TURN, prepare_send_images
 from .openai_support import (
     DEFAULT_IMAGE_MODEL,
     OpenAICircuitBreaker,
@@ -605,7 +606,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
                            usage_events, fallback_state, breaker, route_mode, route_decision, probe_lease,
                            memory_scope_workspace, read_only_memory, diagnostics,
                            api_key, effective_api_key, original_model, model_endpoint,
-                           browser_fetch_enabled=False):
+                           browser_fetch_enabled=False, image_send_enabled=False):
     """Drive one turn against the resident DSH Web host over loopback HTTP.
 
     All host-side capabilities (Python sandbox, image generation, output guard)
@@ -671,7 +672,8 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
         "readOnlyMemory": read_only_memory, "memoryScopeWorkspace": memory_scope_workspace,
         "guard": guard, "readPaths": list(paths), "imageReadPaths": list(authorized_image_paths),
         "provider": provider, "model": model, "thinking": thinking, "vision": vision,
-        "imageGenEnabled": image_gen_enabled, "fallbackEnabled": fallback_enabled,
+        "imageGenEnabled": image_gen_enabled, "imageSendEnabled": bool(image_send_enabled),
+        "fallbackEnabled": fallback_enabled,
         "fallbackActive": bool(fallback_state["active"]),
         "fallbackProvider": fallback_provider, "fallbackModel": fallback_model,
         "auxProvider": aux_provider, "auxModel": aux_model,
@@ -814,6 +816,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                   run_id=None,on_event=None,on_images=None,on_started=None,memory_only=False,memory_check_titles=(),memory_actions=(),
                   openai_proxy_url: str | None=None, image_model: str | None=None,
                   search_url: str="", search_api_key: str="", enable_image_gen: bool | None=None,
+                  enable_image_send: bool | None=None,
                   aux_url: str="", aux_api_key: str="", aux_model: str="",
                   on_usage=None, memory_source_dir: Path | None=None,
                   read_only_memory: bool=False, usage_scene: str="",
@@ -858,6 +861,11 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 vision=False
     fallback_active=route_mode=="fallback"
     probe_lease=(route_decision or {}).get("lease_id")
+    # Sending a picture is a text-model capability: it survives the deepseek-flash
+    # fallback (charts, already-authorized group images) and never spends the
+    # generate_image budget. Memory-only turns and non-delivery channels stay off.
+    image_send_enabled=bool(not memory_only and on_images is not None
+                            and enable_image_send is not False)
     try:
         if fallback_active:
             image_gen_enabled=False
@@ -916,6 +924,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     f"{effective_model}，以先保证回复可用。请如实告知用户当前模型已降级；"
                     "你没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过图片或已经生成图片。"
                     "机器人数据截图可改用 csdata.image(id) 读取文本 metadata；统计图表仍可用 execute_python + matplotlib；"
+                    "统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。"
                     "本轮不要调用 generate_image 或 read_image。\n")
             env=_child_env(root)
             env.update({"DSH_HOME":str(root/"harness"),
@@ -985,6 +994,8 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 env["CSBOT_PROVIDER"]="deepseek-official"
             if image_gen_enabled:
                 env["CSBOT_IMAGE_GEN_ENABLED"]="1"
+            if image_send_enabled:
+                env["CSBOT_IMAGE_SEND_ENABLED"]="1"
             if not memory_only: env.update(web_environment(effective_endpoint,effective_api_key,search_url=search_url,search_api_key=search_api_key))
             def _redact(value):
                 # Diagnostics are crash forensics only: neither side-channel keys nor
@@ -1037,7 +1048,12 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             # daemon. Tool execution, image generation and output guarding exist
             # exactly once, regardless of which transport drives the turn.
             rpc_slots=asyncio.Semaphore(1)
-            submitted_images=0
+            # Two independent budgets: generating spends OpenAI money and stays
+            # capped at 4, while sending is free and capped at the QQ-friendly
+            # 10 images / 40 MiB per turn.
+            generated_images=0
+            sent_images=0
+            sent_image_bytes=0
             browser_fetch_calls=0
             # Capability stays off for memory-only turns and when the operator
             # disabled it; it survives a deepseek-flash fallback (text-only tool).
@@ -1054,7 +1070,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     if inspect.isawaitable(pending): await pending
                 except Exception: pass
             async def dispatch_rpc(event):
-                nonlocal submitted_images, browser_fetch_calls
+                nonlocal generated_images, sent_images, sent_image_bytes, browser_fetch_calls
                 async with rpc_slots:
                     try:
                         if event['method']=='guard_output' and guard is not None:
@@ -1063,9 +1079,11 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                             value=await sandbox.run(event['code'])
                             paths.update(value.get('artifacts',[]))
                             for artifact in value.get('artifacts',[]): _register_image_path(artifact)
-                            if on_images and value.get('deliver_images') and value['exit_code']==0:
-                                await on_images(value['deliver_images'])
-                                submitted_images+=len(value['deliver_images'])
+                            # Exporting a file no longer implies delivering it:
+                            # the model must call send_image explicitly.
+                            if value.get('deliver_images'):
+                                value['note']=('csdata.artifact 仅导出本地文件，不会自动发送；'
+                                               '请调用 send_image 传入 artifacts 中的路径发送给用户。')
                         elif event['method']=='generate_image':
                             if fallback_state["event"] is not None or fallback_state["active"]:
                                 # A step retried on deepseek-flash may still hold
@@ -1074,8 +1092,8 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 raise ValueError('OpenAI 主通道本轮已临时故障并切换到纯文本兜底，当前无法生成或修改图片；请如实告知用户，不要重复调用。')
                             if not image_gen_enabled:
                                 raise ValueError('image generation is not enabled')
-                            if submitted_images>=4:
-                                raise ValueError('每轮最多提交 4 张图片')
+                            if generated_images>=4:
+                                raise ValueError('每轮最多生成 4 张图片')
                             value=await generate_openai_image(
                                 prompt=event.get('prompt',''),api_key=api_key,endpoint=endpoint,
                                 artifacts_dir=workspace/'artifacts',model=effective_image_model,
@@ -1090,18 +1108,49 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                             artifact_file=value['file_path']
                             paths.add(artifact_file)
                             _register_image_path(artifact_file)
-                            if on_images:
-                                persisted=await on_images([{'path':artifact_file,'caption':value['caption']}])
-                                if persisted and persisted[0]:
-                                    # Keep the persisted path authorized too, so the
-                                    # file_path stored in history stays editable next turn.
-                                    value['file_path']=str(persisted[0])
-                                    paths.add(value['file_path'])
-                                    _register_image_path(value['file_path'])
-                            submitted_images+=1
+                            generated_images+=1
                             # Keep the normalized usage out of the model-visible
                             # reply while still recording it for this turn.
                             await report_usage(value.pop('usage', None))
+                        elif event['method']=='send_image':
+                            if not image_send_enabled or on_images is None:
+                                raise ValueError('image sending is not enabled')
+                            prepared=prepare_send_images(
+                                event.get('images'),
+                                allowed_image_paths=authorized_image_paths,
+                                workspace=workspace,
+                                already_sent_count=sent_images,
+                                already_sent_bytes=sent_image_bytes)
+                            persisted=await on_images(
+                                [{'path':item['path'],'caption':item['caption']}
+                                 for item in prepared])
+                            sent_images+=len(prepared)
+                            sent_image_bytes+=sum(item['bytes'] for item in prepared)
+                            if persisted:
+                                for path in persisted:
+                                    if not path: continue
+                                    # Re-authorize the archived copy so "edit the
+                                    # image I just sent" keeps working turn to turn.
+                                    paths.add(str(path))
+                                    _register_image_path(path)
+                            value={
+                                "ok": True,
+                                "count": len(prepared),
+                                "remaining_budget": MAX_SEND_IMAGES_PER_TURN-sent_images,
+                                "sent": [
+                                    {
+                                        "file_path": (str(persisted[idx])
+                                                      if persisted and idx<len(persisted) and persisted[idx]
+                                                      else item["path"]),
+                                        "format": item["format"],
+                                        "width": item["width"],
+                                        "height": item["height"],
+                                        "bytes": item["bytes"],
+                                        "caption": item["caption"],
+                                    }
+                                    for idx,item in enumerate(prepared)
+                                ],
+                            }
                         elif event['method']=='web_fetch_browser':
                             # Second line of the shared web budget: the Node guard
                             # also counts all four web tools per turn.
@@ -1143,7 +1192,8 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     read_only_memory=read_only_memory,diagnostics=diagnostics,
                     api_key=api_key,effective_api_key=effective_api_key,
                     original_model=model,model_endpoint=endpoint,
-                    browser_fetch_enabled=browser_fetch_enabled)
+                    browser_fetch_enabled=browser_fetch_enabled,
+                    image_send_enabled=image_send_enabled)
             profile=root/("memory-import-profile.json" if memory_only else "profile.json")
             profile.write_text(json.dumps(render_profile(env)))
             async with LIVE_SLOTS:

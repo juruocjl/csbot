@@ -763,7 +763,13 @@ class GroupMedia:
         with Image.open(BytesIO(content)) as picture:
             if picture.width * picture.height > MAX_FORWARD_IMAGE_PIXELS:
                 raise ValueError("转发图片像素超限")
+            fmt = str(picture.format or "").upper()
             picture.verify()
+        if fmt == "GIF" and content[:6] in (b"GIF87a", b"GIF89a"):
+            # Keep the original bytes: re-encoding to a single PNG frame would
+            # silently freeze an animated forward sticker.
+            digest = self.host.cache.put(content, private=True)
+            return self._pin(self.host.cache.info(digest))
         with Image.open(BytesIO(content)) as picture:
             picture.seek(0)
             picture.thumbnail((2048, 2048))

@@ -174,7 +174,7 @@ export function apply(ctx) {
       if(memoryExec&&!req.memoryOnly){const foundation=await foundationalContext(memoryExec,req.text+' '+runtimeSupplement);assembly.contexts.push({name:'csbot-layered-memory',text:foundation});}
       if(fallbackActive&&fallbackEnabled&&!req.memoryOnly)assembly.contexts.push({
         name:'csbot-fallback-status',
-        text:`本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；不要调用 generate_image 或 read_image。`,
+        text:`本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
       });
       return next();
     },{global:true});
@@ -287,11 +287,14 @@ export function apply(ctx) {
     // JS-rendering fallback is enabled by the backend, never by a stray shell.
     if(process.env.CSBOT_WEB_ENABLED==='1' && process.env.CSBOT_BROWSER_FETCH_ENABLED!=='0')allow.add('web_fetch_browser');
     if(process.env.CSBOT_IMAGE_GEN_ENABLED==='1' && !fallbackActive)allow.add('generate_image');
+    // Sending is a text-model capability and survives the deepseek-flash
+    // fallback; only getting a *new* picture is disabled there.
+    if(process.env.CSBOT_IMAGE_SEND_ENABLED==='1')allow.add('send_image');
     // Text-only degradation: the host already refuses read_image for a turn
     // launched straight into fallback, and mid-turn steps are caught by the
     // runtime guard below because their schema was frozen before the switch.
     if(fallbackActive)allow.delete('read_image');
-    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0;
+    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0;
     ctx.tools.guard(exec => {
       // Capability downgrade wins over the generic allowlist message so the
       // model gets an actionable, honest reason instead of silently looping.
@@ -300,6 +303,26 @@ export function apply(ctx) {
         if (exec.name === 'read_image') return 'OpenAI 主通道本轮已临时故障，当前已切换到纯文本的 deepseek-flash 兜底模式，无法查看原图。若这是机器人数据截图，可改用 csdata.image(id) 读取文本 metadata；若确需看原图，请如实告知用户这一限制，不要重复调用该工具。';
       }
       if (!allow.has(exec.name)) return 'This tool is not enabled in CSBot.';
+      if (exec.name === 'send_image') {
+        // Validate every item before spending the send budget, so one URL
+        // mistake cannot silently consume the turn's remaining slots.
+        const images = exec.arguments.images;
+        if (!Array.isArray(images) || !images.length) return 'images must be a non-empty array of 1-10 local image files.';
+        if (images.length > 10) return 'send_image accepts at most 10 images per call.';
+        if (imageSendCount + images.length > 10) return 'Image sending budget exhausted (at most 10 images per turn).';
+        for (const item of images) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return 'Each image item must be an object with a path.';
+          if (typeof item.path !== 'string' || !item.path.trim()) return 'Each image item needs a non-empty local file path.';
+          if (/^https?:\/\//i.test(item.path.trim())) return "send_image accepts authorized local file paths, not URLs. For a chat image call csdata.image(id), for an avatar call csdata.call('member_avatar', uid='QQ号'), for a group file call download_group_file, then pass the local path.";
+          let resolved;
+          try {resolved=normalizePathKey(realpathSync(resolve(rootPath,item.path.trim())));}
+          catch {return 'Image file is unavailable; an original image may have been evicted.';}
+          if(!allowedImages.has(resolved))return 'Image path is outside the authorized readable images for this turn.';
+          try {if(statSync(resolved).size > 16*1024**2)return 'Image exceeds the 16 MiB send limit.';}
+          catch {return 'Image file is unavailable; an original image may have been evicted.';}
+        }
+        imageSendCount += images.length;
+      }
       if (exec.name === 'generate_image') {
         // Validate the arguments before spending budget, so a URL mistake does
         // not silently consume one of the four images for this turn.
@@ -336,7 +359,7 @@ export function apply(ctx) {
     });
     ctx.tools.register({
       name:'execute_python',
-      description:'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small result file; csdata.artifact("chart.png", send=True, caption="...") submits an image to the user with this reply.',
+      description:'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small local result file (returned under artifacts) for read/read_image; it is never sent automatically — call send_image with that path when the user should receive it.',
       parameters:{type:'object',properties:{code:{type:'string'}},required:['code'],additionalProperties:false},
       output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
       async execute(args, exec) {
@@ -353,18 +376,49 @@ export function apply(ctx) {
     });
     if(process.env.CSBOT_IMAGE_GEN_ENABLED==='1' && !fallbackActive) ctx.tools.register({
       name:'generate_image',
-      description:'Generate an illustration, meme, sticker, avatar, or creative image using OpenAI gpt-image-2.6-sunburst and automatically deliver it with your reply (both in QQ group chat and on the web AI page). Pass no image_paths for pure text-to-image; pass image_paths to edit one image, redraw an avatar, or combine up to 8 reference images from this turn (use local paths from csdata.image(id), csdata.call("member_avatar", uid="..."), or a previous generate_image file_path; never URLs). Use execute_python + matplotlib for data charts. Max 4 images per turn.',
+      description:'Generate or edit an image with OpenAI gpt-image-2.6-sunburst and save it to a local file_path only — it is NOT sent automatically. To show it to the user you must call send_image with that file_path (read_image first if you want to review it, or keep editing it). Pass no image_paths for pure text-to-image; pass image_paths to edit one image, redraw an avatar, or combine up to 8 reference images from this turn (use local paths from csdata.image(id), csdata.call("member_avatar", uid="..."), or a previous generate_image file_path; never URLs). Use execute_python + matplotlib for data charts. Max 4 images generated per turn.',
       parameters:{type:'object',properties:{
         prompt:{type:'string',description:'Detailed visual prompt (1-4000 chars).'},
         size:{type:'string',enum:['1024x1024','1536x1024','1024x1536','auto']},
         quality:{type:'string',enum:['low','medium','high','auto']},
         background:{type:'string',enum:['auto','opaque','transparent']},
-        caption:{type:'string',description:'Optional short caption (<=120 chars).'},
         image_paths:{type:'array',items:{type:'string'},maxItems:8,description:'Optional authorized local file paths of reference images to edit or combine (full_path from csdata.image(id), csdata.call("member_avatar", uid="..."), or file_path from a recent generate_image result; never URLs).'},
       },required:['prompt'],additionalProperties:false},
       output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
       async execute(args) {
         const reply = await rpc('generate_image',{...args});
+        for (const path of reply.readPaths ?? []) {
+          try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
+        }
+        for (const path of reply.imageReadPaths ?? []) {
+          const resolved=safeRealpath(path);
+          if(resolved)allowedImages.add(resolved);
+        }
+        return reply.result;
+      },
+    });
+    if(process.env.CSBOT_IMAGE_SEND_ENABLED==='1') ctx.tools.register({
+      name:'send_image',
+      description:'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
+      parameters:{type:'object',properties:{
+        images:{
+          type:'array',
+          minItems:1,
+          maxItems:10,
+          items:{
+            type:'object',
+            properties:{
+              path:{type:'string',description:'Authorized local image file path for this turn (never a URL).'},
+              caption:{type:'string',description:'Optional short caption (<=120 chars).'},
+            },
+            required:['path'],
+            additionalProperties:false,
+          },
+        },
+      },required:['images'],additionalProperties:false},
+      output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
+      async execute(args) {
+        const reply = await rpc('send_image',{images:args.images});
         for (const path of reply.readPaths ?? []) {
           try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
         }

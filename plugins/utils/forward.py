@@ -187,7 +187,7 @@ async def send_group_forward_nodes(bot, group_id: str | int, nodes: Message, *, 
 async def send_long_group_text(bot, group_id: str | int, text: str, *, title: str = "CSBot",
                                node_nickname: str = "CSBot", prompt_text: str | None = None,
                                prompt_user_id: str | None = None, prompt_nickname: str = "用户提问",
-                               extra_image_segments: list[MessageSegment] | None = None,
+                               extra_image_segments: list[MessageSegment | Message] | None = None,
                                min_chars: int = DEFAULT_FORWARD_MIN_CHARS,
                                min_lines: int = DEFAULT_FORWARD_MIN_LINES,
                                always_forward: bool = False,
@@ -214,7 +214,8 @@ async def send_long_group_text(bot, group_id: str | int, text: str, *, title: st
         nickname = node_nickname if total == 1 else f"{node_nickname} {index}/{total}"
         nodes += MessageSegment.node_custom(bot_uin, nickname, _render(render_segment, chunk))
     for segment in extra_image_segments or []:
-        nodes += MessageSegment.node_custom(bot_uin, f"{node_nickname} 配图", Message(segment))
+        content = segment if isinstance(segment, Message) else Message(segment)
+        nodes += MessageSegment.node_custom(bot_uin, f"{node_nickname} 配图", content)
     previews = list(chunks)
     if prompt_text:
         previews.insert(0, prompt_text)
@@ -231,7 +232,7 @@ async def send_long_group_text(bot, group_id: str | int, text: str, *, title: st
 async def send_or_forward_group_text(bot, group_id: str | int, text: str, *, title: str = "CSBot",
                                      node_nickname: str = "CSBot",
                                      render_segment=None,
-                                     extra_image_segments: list[MessageSegment] | None = None,
+                                     extra_image_segments: list[MessageSegment | Message] | None = None,
                                      prompt_text: str | None = None,
                                      prompt_user_id: str | None = None,
                                      min_chars: int = DEFAULT_FORWARD_MIN_CHARS,
@@ -251,5 +252,5 @@ async def send_or_forward_group_text(bot, group_id: str | int, text: str, *, tit
     else:
         message += render_segment(str(text or ""))
     for segment in extra_image_segments or []:
-        message += segment
+        message += segment if isinstance(segment, Message) else Message(segment)
     return await bot.send_group_msg(group_id=int(group_id), message=message)

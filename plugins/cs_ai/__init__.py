@@ -88,6 +88,8 @@ runtime_config.register_default("cs_ai_persona", "auto")
 GROUP_RANKING_RESULT_LIMIT = 10
 AI_FORWARD_MIN_CHARS = DEFAULT_FORWARD_MIN_CHARS
 AI_FORWARD_MIN_LINES = DEFAULT_FORWARD_MIN_LINES
+# 4 张及以上配图一律走合并转发：直发多图在 QQ 群里容易刷屏/被折叠。
+AI_FORWARD_MIN_IMAGES = 4
 
 MARKDOWN_PATTERN = re.compile(
     r"(^\s{0,3}#{1,6}\s+)|"
@@ -289,7 +291,7 @@ async def _send_ai_forward_result(
     *,
     prompt: str | None = None,
     prompt_user_id: str | None = None,
-    extra_image_segments: list[MessageSegment] | None = None,
+    extra_image_segments: list[MessageSegment | Message] | None = None,
 ) -> bool:
     """长文/图文回复统一走合并转发；只在这里尝试，失败由调用方回退直发。"""
     ok, _ = await send_long_group_text(
@@ -1250,21 +1252,31 @@ async def ai_ask2(
                 publish(chat_id,{'type':'status','status':'interrupted'})
         return MessageSegment.at(uid) + " 这次没能完成，记录已保留，可以稍后重试。"
     from ai_runtime.store import state_store
-    generated=state_store().rows('SELECT digest FROM run_images WHERE run_id=?',(chat_id,))
-    image_segments: list[MessageSegment] = []
+    image_rows=state_store().rows(
+        'SELECT digest, caption FROM run_images WHERE run_id=? ORDER BY rowid',(chat_id,))
+    image_items: list[tuple[MessageSegment, str]] = []
     image_notes: list[str] = []
-    if generated:
-        for image in generated:
-            try:
-                with media_cache().lease(image['digest']) as image_path:
-                    image_segments.append(image_segment(image_path.read_bytes()))
-            except FileNotFoundError:
-                image_notes.append('生成的原图已淘汰，未发送低清替代图；可让我重新生成。')
+    for image in image_rows:
+        try:
+            with media_cache().lease(image['digest']) as image_path:
+                # 发送原图，绝不用低清缩略图替代。
+                image_items.append((
+                    image_segment(image_path.read_bytes()),
+                    str(image['caption'] or '').strip(),
+                ))
+        except FileNotFoundError:
+            image_notes.append('待发送的原图已淘汰，未发送低清替代图。')
     forward_text = ai_text
     if image_notes:
         forward_text = ai_text + "\n" + "\n".join(image_notes)
-    if _should_forward_ai_result(ai_text):
-        # 1A：长文无论是否带生成图都先尝试合并转发（图片作为独立节点同发）。
+    if _should_forward_ai_result(ai_text) or len(image_items) >= AI_FORWARD_MIN_IMAGES:
+        # 长文，或 ≥4 张配图：统一合并转发，每个配图节点自带 caption + 图。
+        forward_images: list[Message | MessageSegment] = []
+        for segment, caption in image_items:
+            if caption:
+                forward_images.append(Message([MessageSegment.text(caption), segment]))
+            else:
+                forward_images.append(segment)
         sent_forward = False
         try:
             sent_forward = await _send_ai_forward_result(
@@ -1273,16 +1285,18 @@ async def ai_ask2(
                 forward_text,
                 prompt=text,
                 prompt_user_id=uid,
-                extra_image_segments=image_segments,
+                extra_image_segments=forward_images,
             )
         except Exception as e:
             logger.warning(f"prepare ai forward result failed: {e}")
         if sent_forward:
             return None
 
-    # 常规群消息回退路径：转发失败或短文直发，绝不再重复发一条。
+    # 常规群消息回退路径：转发失败，或短文 + 1~3 张图直发，绝不再重复发一条。
     ai_message = _render_at_segments(ai_text)
-    for segment in image_segments:
+    for segment, caption in image_items:
+        if caption and caption not in ai_text:
+            ai_message += f"\n{caption}"
         ai_message += segment
     if image_notes:
         ai_message += "\n" + "\n".join(image_notes)

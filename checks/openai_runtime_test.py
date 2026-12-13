@@ -612,7 +612,10 @@ class GenerateImageTest(_UpstreamTest):
         self.assertEqual(_ImageHandler.calls[0]["auth"], "Bearer sk-secret-test-key")
         self.assertEqual(_ImageHandler.calls[0]["path"], "/images/generations")
         self.assertNotIn("sk-secret-test-key", json.dumps(result))
-        self.assertTrue(result["ok"] and result["delivered"])
+        self.assertTrue(result["ok"])
+        # Generation only writes the local file; delivery is an explicit
+        # `send_image` call, so the tool must never claim it already sent.
+        self.assertFalse(result["delivered"])
         self.assertEqual(result["mode"], "generate")
         self.assertEqual(result["reference_count"], 0)
         self.assertEqual(_ImageHandler.calls[1]["payload"]["output_format"], "png")

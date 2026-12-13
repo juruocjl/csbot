@@ -76,6 +76,37 @@ class QQOutputGuardLogicTest(unittest.TestCase):
             "__init__ 和 snake_case_name，算式 2 * 3 * 4 不动",
         )
 
+    def test_markdown_pipe_table_becomes_plain_sentences(self):
+        draft = "| 地图 | 胜率 |\n|---|---|\n| 荒漠迷城 | 62% |\n| 炼狱小镇 | 55% |"
+        self.assertEqual(
+            GUARD.normalize_qq_plain_text(draft),
+            "地图：荒漠迷城；胜率：62%\n地图：炼狱小镇；胜率：55%",
+        )
+
+    def test_alignment_separator_is_removed(self):
+        draft = "| 项目 | 数值 |\n|:---|---:|\n| 击杀 | 20 |"
+        self.assertEqual(GUARD.normalize_qq_plain_text(draft), "项目：击杀；数值：20")
+
+    def test_empty_cells_are_skipped(self):
+        draft = "| 项目 | 数值 |\n|---|---|\n| A | 1 |\n|  | 2 |"
+        self.assertEqual(
+            GUARD.normalize_qq_plain_text(draft),
+            "项目：A；数值：1\n数值：2",
+        )
+
+    def test_mismatched_columns_join_non_empty_cells(self):
+        draft = "| a | b |\n|---|---|\n| 1 |"
+        self.assertEqual(GUARD.normalize_qq_plain_text(draft), "1")
+
+    def test_header_only_table_joins_with_slash(self):
+        draft = "| 只有表头 | 第二列 |\n|---|---|"
+        self.assertEqual(GUARD.normalize_qq_plain_text(draft), "只有表头 / 第二列")
+
+    def test_plain_single_line_pipes_are_untouched(self):
+        for draft in ("A | B", "命令行: ls | grep x", "2 * 3 * 4"):
+            with self.subTest(draft=draft):
+                self.assertEqual(GUARD.normalize_qq_plain_text(draft), draft)
+
 
 if __name__ == "__main__":
     unittest.main()

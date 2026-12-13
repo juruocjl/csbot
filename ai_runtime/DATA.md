@@ -95,7 +95,7 @@ print(csdata.image("消息里[image:...]的ID"))
 
 新归档的 @ 使用 `atv2` 保存被 @ 对象的 QQ 号及消息记录时取得的群内显示名。检索、引用和本轮提问可能显示 `@当时显示名([at:QQ号])`：QQ 号是身份依据，名称只是当时的显示快照，不能据此断定现在仍使用该名字。旧 `at` 记录或取名失败时只有 `[at:QQ号]`；不要用当前成员昵称补写历史。`[at:all]` 不代表具体成员。
 
-`image` 先验证图片确实出现在本群，再返回 `image_id/full_status/full_path/thumbnail_path` 和已知尺寸。原图总预算 1 GiB，LRU 淘汰；缩略图暂不清理。`available` 才有 full_path；`evicted` 是正常淘汰，`missing` 是文件缺失。`available` 时先用原生 `read_image` 读取 `full_path`，不可用或读失败再试 `thumbnail_path`；它会生成模型预览，预览变小不等于归档只剩缩略图，也不能把预览说成逐像素原图检查。读图报错不等于原图淘汰，应按实际状态说明。不会为已淘汰原图自动联网重新下载。
+`image` 先验证图片确实出现在本群，再返回 `image_id/full_status/full_path/thumbnail_path` 和已知尺寸。原图总预算 1 GiB，LRU 淘汰；缩略图暂不清理。`available` 才有 full_path；`evicted` 是正常淘汰，`missing` 是文件缺失。`available` 时先用原生 `read_image` 读取 `full_path`，不可用或读失败再试 `thumbnail_path`；它会生成模型预览，预览变小不等于归档只剩缩略图，也不能把预览说成逐像素原图检查。读图报错不等于原图淘汰，应按实际状态说明。不会为已淘汰原图自动联网重新下载。本轮最多租用 20 张原图（`pin_image`），超出直接报错。
 
 机器人生成的图片还可能是语义归档，仍用相同的 `csdata.image(id)` 查询，无新增工具：
 
@@ -112,9 +112,11 @@ print(csdata.image("消息里[image:...]的ID"))
 
 可用 matplotlib 生成图表，再 `csdata.artifact("chart.png")` 导出。每文件最多 2 MiB、每脚本最多 8 个，仅 PNG/JPEG/TXT/CSV/JSON；文件名用英文字母、数字、下划线或短横线。工具返回宿主机只读路径，可用 read/read_image 复核。这些临时结果在该会话下一轮开始时清理；需要时重新计算。不要把脚本、数据库连接或内部路径放进普通群聊回复。
 
-需要把图实际交给用户时，使用 `csdata.artifact("chart.png", send=True, caption="每月胜率")`。只有成功执行脚本、验证通过的 PNG/JPEG 才会提交，每轮最多 4 张。QQ 会随本轮回复实际发送并归档，网页显示有权限的图片；不要只回复本地文件路径或声称尚未提交的图已发出。普通 `artifact()` 只导出供检查，不会自动发送。
+需要把图实际交给用户时，必须再调用一次 `send_image` 并传入上一步返回的 `file_path`。`csdata.artifact(...)` 本身只导出本地文件（不存在 `send=True`），`artifacts` 里的路径可直接 `read_image` 复核或 `read` 检查；只有成功调用 `send_image` 才算发出。不要只回复本地文件路径，也不要在未成功发送时声称图已发出。
 
-需要生成创意插画、表情包、场景图或头像时，直接调用原生 `generate_image` 工具（`gpt-image-2.6-sunburst`，自动随本轮回复发送并归档，网页可见；每轮与脚本图表合计最多 4 张）。它返回 `delivered: true` 即表示已提交，不要在正文贴本地路径或再声称未发送。数据可视化图表仍使用 `execute_python` + `matplotlib` + `csdata.artifact(..., send=True)`。
+需要生成创意插画、表情包、场景图或头像时，调用原生 `generate_image` 工具（`gpt-image-2.6-sunburst`）。它只生成或修改图片并落盘到本地 `file_path`，**不会自动发送**；返回 `delivered: false` 只表示已落盘，可先 `read_image` 复核或继续修改，要发给用户必须再调用 `send_image`。每轮最多生成 4 张（与发送预算相互独立）。
+
+需要把任意图片发给用户时，统一调用原生 `send_image` 工具：一次可传 1~10 张本地图片路径（按顺序发送）并附可选 `caption`（≤120 字），支持 PNG/JPEG/WEBP/GIF，动图保留全部帧，每轮最多 10 张、累计 ≤40 MiB。来源涵盖 `generate_image` 的 `file_path`、`execute_python` 的 `csdata.artifact` 产物、`csdata.image(id)` 的历史群图/表情/动图、`csdata.call('member_avatar', uid='QQ号')` 的头像、`download_group_file`/`read_forward` 取到的群文件与转发图，以及本会话近期已发过的图。严禁传 URL，严禁在正文里贴本地路径代替发送；只有 `send_image` 成功返回才算发出。数据可视化图表仍先 `execute_python` + `matplotlib` 生成，再 `send_image` 发送。
 
 改图或合成时传 `image_paths`（本轮已授权的本地图片路径，最多 8 张，禁传 URL）：改群聊图片先 `csdata.image(id)` 取 `full_path`（原图已淘汰时用 `thumbnail_path`）；改群成员头像或做多头像融合先 `csdata.call('member_avatar', uid='QQ号')` 取 `full_path`，`avatar_url` 只是地址不能当路径传；连续改图直接复用上一轮或上一步 `generate_image` 返回的 `file_path`（同群或同一网页会话内仍被授权，已淘汰不可读时如实说明）。单张走 `/images/edits` 的 `image` 字段、多张走 `image[]`；越权路径、符号链接、非图像字节和超过 8 张都会被直接拒绝。
 
@@ -169,7 +171,7 @@ print(csdata.call('read_forward', record_id=2345, fetch_images=True))  # 顺便�
 
 - `group_files(folder_id='', search='', limit=50)`：根目录用 `get_group_root_files`，子目录用 `get_group_files_by_folder`；只返回 `file_id/file_name/file_size/busid/uploader_name/upload_time` 与本群子目录。`search` 大小写无关匹配文件名/上传者/目录名，`limit` 最大 100，`total_files/truncated` 提示是否还有更多。返回的 `file_id` 只在本轮有效。
 - `download_group_file(record_id|file_id|forward_ref)`：三者只能传一个。`record_id` 用于 `[file:...]` 消息（旧消息没存元数据时按发送者与时间在根目录匹配）；`file_id` 必须来自本轮 `group_files`，否则拒绝，防止拿别群或伪造 ID 越权；`forward_ref` 来自 `read_forward`。
-- 护栏：单文件 ≤ 20 MiB，每轮最多 4 个群文件、累计 ≤ 32 MiB；转发内图片单独限额（单图 ≤ 16 MiB、≤ 64M 像素），并共用每轮 8 张图片读取预算。超限直接报错，不能“先下载再说”。
+- 护栏：单文件 ≤ 20 MiB，每轮最多 4 个群文件、累计 ≤ 32 MiB；转发内图片单独限额（单图 ≤ 16 MiB、≤ 64M 像素），并共用每轮 20 张原图租用预算。超限直接报错，不能“先下载再说”。转发内 GIF 按原始字节保存，动图帧不会被压成单帧；下载到的图片可用 `send_image` 原样转发给用户。
 - 落盘返回 `container_path`（`/files/xxx`）、`host_path`、`size_bytes`、`is_text`、`is_image`，文本还带 2000 字 `text_preview`。下载目录以只读方式挂进脚本容器的 `/files`：PDF/DOCX/XLSX/CSV/ZIP/文本都可在当前脚本里直接解析，例如：
 
 ```python

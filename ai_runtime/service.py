@@ -19,6 +19,7 @@ from .context import catch_up,fetch_block
 from .data import DataBroker
 from .group import GroupKnowledge, CALLS as GROUP_CALLS
 from .image_identity import with_image_identities
+from .image_send import MAX_SEND_IMAGES_PER_TURN
 from .media import media_cache
 from .runner import run_dsh,scope_key
 from .store import state_store
@@ -152,7 +153,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                 def pin_image(image):
                     digest=image['image_id']
                     if image['full_path'] and digest not in pinned:
-                        if len(pinned)>=8: raise ValueError('image budget exhausted (8 per turn)')
+                        if len(pinned)>=20: raise ValueError('image budget exhausted (20 per turn)')
                         if image.get('storage') != 'resource':
                             leases.enter_context(media_cache().lease(digest))
                         pinned.add(digest)
@@ -196,8 +197,11 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                     store.execute("UPDATE runs SET status='running' WHERE id=?",(chat_id,))
                     publish(chat_id,{'type':'status','status':'running','thinking_enabled':thinking})
                 async def images(values):
-                    if len(store.rows('SELECT id FROM run_images WHERE run_id=?',(chat_id,)))+len(values)>4:
-                        raise ValueError('每轮最多提交 4 张图片')
+                    # Shared hard cap for every delivery path (send_image calls
+                    # accumulate across the turn); the runner also enforces its
+                    # own 10-image / 40 MiB send budget.
+                    if len(store.rows('SELECT id FROM run_images WHERE run_id=?',(chat_id,)))+len(values)>MAX_SEND_IMAGES_PER_TURN:
+                        raise ValueError('每轮最多发送 10 张图片')
                     persisted_paths=[]
                     for value in values:
                         digest=media_cache().put(Path(value['path']).read_bytes(),private=True)
@@ -231,6 +235,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                     memory_source_dir=memory_source_dir,
                     read_only_memory=bool(memory_source_dir is not None),
                     usage_scene=effective_usage_scene,enable_image_gen=effective_image_gen,
+                    enable_image_send=(channel in {"qq", "web"}),
                     session_title=session_title(channel,gid,uid),
                     files_dir=turn_files,
                     base_persona=base_persona,
@@ -239,7 +244,7 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                 if not output.strip():
                     generated=store.rows('SELECT id FROM run_images WHERE run_id=?',(chat_id,))
                     if generated:
-                        output="图片已生成。"
+                        output="图片已发送。"
                 if not output.strip(): raise RuntimeError("model returned no public answer")
                 # Legacy record compatibility; detailed native events use scoped SSE access.
                 for event in result["tools"]:

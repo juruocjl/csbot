@@ -30,6 +30,15 @@ export const inject = ['agents', 'sessionPersistence', 'compaction', 'tools', 's
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const READ_ONLY_NOTICE = 'CSBot DSH Web 当前处于只读审阅模式；如需交互调试请设置 CSBOT_DSH_WEB_ALLOW_INTERACTIVE=1';
 const WEB_INTERACTIVE = process.env.CSBOT_DSH_WEB_ALLOW_INTERACTIVE === '1';
+// Windows paths are case-insensitive, so an authorized file can be spelled with
+// different letter case (`C:\Users` vs `c:\users`). Allowlist keys and the
+// workspace prefix test therefore fold case on win32 only; POSIX keeps the
+// strict byte-for-byte comparison. Mirrors `normalizePathKey` in bridge.mjs.
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32';
+const normalizePathKey = p => {
+  const text = String(p);
+  return CASE_INSENSITIVE_PATHS ? text.toLowerCase() : text;
+};
 
 // The ledger and the DSH provider id differ: DSH mounts the domestic direct
 // channel as `deepseek-official`, while billing must always read `deepseek`.
@@ -152,6 +161,9 @@ class TurnState {
     this.thinking = Boolean(request.thinking);
     this.vision = Boolean(request.vision);
     this.imageGenEnabled = Boolean(request.imageGenEnabled);
+    // Sending an already-authorized picture is independent of generating one and
+    // survives the deepseek-flash fallback.
+    this.imageSendEnabled = Boolean(request.imageSendEnabled);
     this.compact = Boolean(request.compact);
     this.usageScene = String(request.usageScene || '');
     this.auxProvider = String(request.auxProvider || process.env.CSBOT_AUX_PROVIDER || this.provider);
@@ -181,18 +193,20 @@ class TurnState {
       : (process.env.CSBOT_WEB_ENABLED === '1' && process.env.CSBOT_BROWSER_FETCH_ENABLED !== '0');
     if (this.browserFetchEnabled) this.allow.add('web_fetch_browser');
     if (this.imageGenEnabled && !this.fallbackActive) this.allow.add('generate_image');
+    if (this.imageSendEnabled) this.allow.add('send_image');
     if (this.fallbackActive) this.allow.delete('read_image');
     this.allowedFiles = new Set((request.readPaths ?? []).map(path => {
-      try { return realpathSync(path); } catch { return null; }
+      try { return normalizePathKey(realpathSync(path)); } catch { return null; }
     }).filter(Boolean));
     const safeRealpath = path => {
-      try { return realpathSync(path); } catch { return null; }
+      try { return normalizePathKey(realpathSync(path)); } catch { return null; }
     };
     this.allowedImages = new Set((request.imageReadPaths ?? []).map(safeRealpath).filter(Boolean));
     this.toolCount = 0;
     this.searchCount = 0;
     this.webCount = 0;
     this.imageGenCount = 0;
+    this.imageSendCount = 0;
     this.inputEvidence = this.remember ? [{id: 'request:' + randomUUID(), kind: 'user', text: this.text}] : [];
     this.runtimeSupplement = '';
     this.hadSteer = false;
@@ -419,7 +433,7 @@ export function apply(ctx) {
     if (turn.fallbackActive && turn.fallbackEnabled) {
       assembly.contexts.push({
         name: 'csbot-fallback-status',
-        text: `本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${turn.fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；不要调用 generate_image 或 read_image。`,
+        text: `本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${turn.fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
       });
     }
     return next();
@@ -541,6 +555,8 @@ export function apply(ctx) {
     turn.fallbackActive = true;
     turn.allow.delete('read_image');
     turn.allow.delete('generate_image');
+    // `send_image` deliberately survives: charts and already-authorized group
+    // images can still be delivered by the text-only fallback model.
     if (turn.fallbackNotified) return;
     turn.fallbackNotified = true;
     turn.emit({
@@ -567,6 +583,26 @@ export function apply(ctx) {
       if (exec.name === 'read_image') return 'OpenAI 主通道本轮已临时故障，当前已切换到纯文本的 deepseek-flash 兜底模式，无法查看原图。若这是机器人数据截图，可改用 csdata.image(id) 读取文本 metadata；若确需看原图，请如实告知用户这一限制，不要重复调用该工具。';
     }
     if (!turn.allow.has(exec.name)) return 'This tool is not enabled in CSBot.';
+    if (exec.name === 'send_image') {
+      // Validate every item before spending the send budget, so one URL mistake
+      // cannot silently consume the turn's remaining slots.
+      const images = exec.arguments.images;
+      if (!Array.isArray(images) || !images.length) return 'images must be a non-empty array of 1-10 local image files.';
+      if (images.length > 10) return 'send_image accepts at most 10 images per call.';
+      if (turn.imageSendCount + images.length > 10) return 'Image sending budget exhausted (at most 10 images per turn).';
+      for (const item of images) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return 'Each image item must be an object with a path.';
+        if (typeof item.path !== 'string' || !item.path.trim()) return 'Each image item needs a non-empty local file path.';
+        if (/^https?:\/\//i.test(item.path.trim())) return "send_image accepts authorized local file paths, not URLs. For a chat image call csdata.image(id), for an avatar call csdata.call('member_avatar', uid='QQ号'), for a group file call download_group_file, then pass the local path.";
+        let resolved;
+        try { resolved = normalizePathKey(realpathSync(resolve(turn.sessionWorkspace, item.path.trim()))); }
+        catch { return 'Image file is unavailable; an original image may have been evicted.'; }
+        if (!turn.allowedImages.has(resolved)) return 'Image path is outside the authorized readable images for this turn.';
+        try { if (statSync(resolved).size > 16 * 1024 ** 2) return 'Image exceeds the 16 MiB send limit.'; }
+        catch { return 'Image file is unavailable; an original image may have been evicted.'; }
+      }
+      turn.imageSendCount += images.length;
+    }
     if (exec.name === 'generate_image') {
       // Validate arguments before spending budget, so a URL mistake does not
       // silently consume one of the four images for this turn.
@@ -578,7 +614,7 @@ export function apply(ctx) {
           if (typeof rawPath !== 'string' || !rawPath.trim()) return 'Each item in image_paths must be a non-empty local file path.';
           if (/^https?:\/\//i.test(rawPath.trim())) return "image_paths accepts authorized local file paths, not URLs. For this group's QQ avatar, call csdata.call('member_avatar', uid='QQ号') via execute_python first; for a chat image, call csdata.image(id) first, then pass its full_path.";
           let resolved;
-          try { resolved = realpathSync(resolve(turn.sessionWorkspace, rawPath.trim())); }
+          try { resolved = normalizePathKey(realpathSync(resolve(turn.sessionWorkspace, rawPath.trim()))); }
           catch { return 'Reference image file is unavailable; an original image may have been evicted.'; }
           if (!turn.allowedImages.has(resolved)) return 'Reference image path is outside the authorized readable images for this turn.';
           try { if (statSync(resolved).size > 32 * 1024 ** 2) return 'Reference image exceeds read limit.'; }
@@ -601,9 +637,9 @@ export function apply(ctx) {
         // tool-fs resolves relative paths against the session cwd, so the guard
         // does the same; a read-only birthday turn may still read this turn's
         // own DATA.md/SOURCE.md from its separate ownWorkspace.
-        const path = realpathSync(resolve(turn.sessionWorkspace, exec.arguments.file_path));
+        const path = normalizePathKey(realpathSync(resolve(turn.sessionWorkspace, exec.arguments.file_path)));
         const roots = [turn.sessionWorkspace, turn.ownWorkspace].map(value => {
-          try { return realpathSync(value); } catch { return resolve(value); }
+          try { return normalizePathKey(realpathSync(value)); } catch { return normalizePathKey(resolve(value)); }
         });
         const within = roots.some(root => path === root || path.startsWith(root + sep));
         if (!(within || turn.allowedFiles.has(path))) return 'Path is outside the authorized read-only workspace.';
@@ -616,7 +652,7 @@ export function apply(ctx) {
   // through `exec.agent.session.id`, so no cross-conversation state is shared.
   ctx.tools.register({
     name: 'execute_python',
-    description: 'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small result file; csdata.artifact("chart.png", send=True, caption="...") submits an image to the user with this reply.',
+    description: 'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small local result file (returned under artifacts) for read/read_image; it is never sent automatically — call send_image with that path when the user should receive it.',
     parameters: {type: 'object', properties: {code: {type: 'string'}}, required: ['code'], additionalProperties: false},
     output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
     async execute(args, exec) {
@@ -624,10 +660,10 @@ export function apply(ctx) {
       if (!turn) throw new Error('execute_python is only available to a managed CSBot turn.');
       const reply = await rpc(turn, 'execute_python', {code: args.code});
       for (const path of reply.readPaths ?? []) {
-        try { turn.allowedFiles.add(realpathSync(path)); } catch {}
+        try { turn.allowedFiles.add(normalizePathKey(realpathSync(path))); } catch {}
       }
       for (const path of reply.imageReadPaths ?? []) {
-        try { turn.allowedImages.add(realpathSync(path)); } catch {}
+        try { turn.allowedImages.add(normalizePathKey(realpathSync(path))); } catch {}
       }
       return reply.result;
     },
@@ -635,13 +671,12 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'generate_image',
-    description: 'Generate an illustration, meme, sticker, avatar, or creative image using OpenAI gpt-image-2.6-sunburst and automatically deliver it with your reply (both in QQ group chat and on the web AI page). Pass no image_paths for pure text-to-image; pass image_paths to edit one image, redraw an avatar, or combine up to 8 reference images from this turn (use local paths from csdata.image(id), csdata.call("member_avatar", uid="..."), or a previous generate_image file_path; never URLs). Use execute_python + matplotlib for data charts. Max 4 images per turn.',
+    description: 'Generate or edit an image with OpenAI gpt-image-2.6-sunburst and save it to a local file_path only — it is NOT sent automatically. To show it to the user you must call send_image with that file_path (read_image first if you want to review it, or keep editing it). Pass no image_paths for pure text-to-image; pass image_paths to edit one image, redraw an avatar, or combine up to 8 reference images from this turn (use local paths from csdata.image(id), csdata.call("member_avatar", uid="..."), or a previous generate_image file_path; never URLs). Use execute_python + matplotlib for data charts. Max 4 images generated per turn.',
     parameters: {type: 'object', properties: {
       prompt: {type: 'string', description: 'Detailed visual prompt (1-4000 chars).'},
       size: {type: 'string', enum: ['1024x1024', '1536x1024', '1024x1536', 'auto']},
       quality: {type: 'string', enum: ['low', 'medium', 'high', 'auto']},
       background: {type: 'string', enum: ['auto', 'opaque', 'transparent']},
-      caption: {type: 'string', description: 'Optional short caption (<=120 chars).'},
       image_paths: {type: 'array', items: {type: 'string'}, maxItems: 8, description: 'Optional authorized local file paths of reference images to edit or combine (full_path from csdata.image(id), csdata.call("member_avatar", uid="..."), or file_path from a recent generate_image result; never URLs).'},
     }, required: ['prompt'], additionalProperties: false},
     output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
@@ -650,10 +685,44 @@ export function apply(ctx) {
       if (!turn) throw new Error('generate_image is only available to a managed CSBot turn.');
       const reply = await rpc(turn, 'generate_image', {...args});
       for (const path of reply.readPaths ?? []) {
-        try { turn.allowedFiles.add(realpathSync(path)); } catch {}
+        try { turn.allowedFiles.add(normalizePathKey(realpathSync(path))); } catch {}
       }
       for (const path of reply.imageReadPaths ?? []) {
-        try { turn.allowedImages.add(realpathSync(path)); } catch {}
+        try { turn.allowedImages.add(normalizePathKey(realpathSync(path))); } catch {}
+      }
+      return reply.result;
+    },
+  });
+
+  ctx.tools.register({
+    name: 'send_image',
+    description: 'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
+    parameters: {type: 'object', properties: {
+      images: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 10,
+        items: {
+          type: 'object',
+          properties: {
+            path: {type: 'string', description: 'Authorized local image file path for this turn (never a URL).'},
+            caption: {type: 'string', description: 'Optional short caption (<=120 chars).'},
+          },
+          required: ['path'],
+          additionalProperties: false,
+        },
+      },
+    }, required: ['images'], additionalProperties: false},
+    output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
+    async execute(args, exec) {
+      const turn = turnForAgent(exec.agent);
+      if (!turn) throw new Error('send_image is only available to a managed CSBot turn.');
+      const reply = await rpc(turn, 'send_image', {images: args.images});
+      for (const path of reply.readPaths ?? []) {
+        try { turn.allowedFiles.add(normalizePathKey(realpathSync(path))); } catch {}
+      }
+      for (const path of reply.imageReadPaths ?? []) {
+        try { turn.allowedImages.add(normalizePathKey(realpathSync(path))); } catch {}
       }
       return reply.result;
     },
