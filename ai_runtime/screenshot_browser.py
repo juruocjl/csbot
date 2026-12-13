@@ -13,12 +13,19 @@ plugins that render pages and exercised directly by offline unit tests.
 
 import asyncio
 import inspect
+import json
 import logging
 import os
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+import time
 
 from pyppeteer import connect as default_connect
 from pyppeteer import launch as default_launch
 from pyppeteer.errors import BrowserError, NetworkError, PageError
+from pyppeteer.launcher import chromium_executable, defaultArgs
 
 try:  # websockets is a pyppeteer dependency; keep the import defensive.
     from websockets.exceptions import ConnectionClosed as _WebSocketClosed
@@ -37,6 +44,13 @@ WINDOWS_LAUNCH_ARGS = [
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_MAX_USES = 200
 CLOSE_TIMEOUT = 10.0
+# Waiting for a fresh browser's DevTools endpoint must never block the asyncio
+# loop: ``pyppeteer.launch`` polls it with a blocking ``urlopen`` + sleep loop
+# (30 s ceiling) and removes the profile with ``shutil.rmtree``.  Both used to
+# run inside NoneBot's loop and froze every bot/uvicorn task for the whole
+# browser start, which is what made the page's ``networkidle0`` navigation miss
+# its 30 s deadline.
+DEFAULT_LAUNCH_TIMEOUT_MS = 20000
 
 # Chromium lifetime belongs to this pool: NoneBot's driver.on_shutdown and the
 # rebuild path close it.  pyppeteer must therefore not replace the process-wide
@@ -111,6 +125,151 @@ def launch_args(platform=None):
     return args
 
 
+def launch_timeout_seconds():
+    """Upper bound for a fresh browser's DevTools endpoint (async wait only)."""
+    return _positive_int('CS_SCREENSHOT_LAUNCH_TIMEOUT_MS', DEFAULT_LAUNCH_TIMEOUT_MS) / 1000
+
+
+def browser_executable():
+    """The bundled Chromium/Edge path, or ``None`` when it is not installed.
+
+    Returning ``None`` makes the caller fall back to ``pyppeteer.launch`` for the
+    (rare) first-run case where Chromium still has to be downloaded; that path is
+    slow and blocking, but it is never the steady-state one.
+    """
+    configured = str(os.getenv('PYPPETEER_EXECUTABLE_PATH') or '').strip()
+    try:
+        candidate = Path(configured) if configured else Path(str(chromium_executable()))
+    except Exception:  # pragma: no cover - defensive, launcher internals differ
+        return None
+    return str(candidate) if candidate.is_file() else None
+
+
+def _free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def _devtools_websocket(raw):
+    """``webSocketDebuggerUrl`` from a ``/json/version`` HTTP response, if any."""
+    body = raw.rpartition(b'\r\n\r\n')[2]
+    try:
+        payload = json.loads(body.decode('utf-8', 'replace'))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    value = payload.get('webSocketDebuggerUrl') if isinstance(payload, dict) else None
+    return value if isinstance(value, str) and value.startswith('ws://') else None
+
+
+async def devtools_endpoint(port, process, deadline):
+    """Wait for ``127.0.0.1:<port>/json/version`` without blocking the loop.
+
+    ``time.monotonic`` drives the deadline and every socket call is an ``await``,
+    so a slow browser start leaves the shared loop free to serve the bot and the
+    page being rendered.
+    """
+    last_error = None
+    request = (
+        f'GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+        'Connection: close\r\n\r\n'
+    ).encode()
+    while True:
+        code = getattr(process, 'returncode', None)
+        if code is not None:
+            raise RuntimeError(
+                f'screenshot browser exited before its DevTools endpoint was ready (code {code})')
+        raw = b''
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection('127.0.0.1', port), timeout=2.0)
+        except (OSError, asyncio.TimeoutError) as exc:
+            last_error = exc
+        else:
+            try:
+                writer.write(request)
+                await asyncio.wait_for(writer.drain(), timeout=2.0)
+                # Chromium may keep the DevTools connection open, so never read
+                # to EOF: one small read carries the whole /json/version body.
+                while len(raw) < 65536:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                    if not chunk:
+                        break
+                    raw += chunk
+                    if _devtools_websocket(raw):
+                        break
+            except (OSError, asyncio.TimeoutError) as exc:
+                last_error = exc
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:  # pragma: no cover - close is best effort
+                    pass
+        endpoint = _devtools_websocket(raw)
+        if endpoint:
+            return endpoint
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                'screenshot browser DevTools endpoint was not ready within '
+                f'{launch_timeout_seconds():g}s ({last_error!r})')
+        await asyncio.sleep(0.05)
+
+
+async def spawn_chromium(port, profile, executable):
+    """Start Chromium with an explicit DevTools port and profile directory."""
+    args = [
+        str(executable),
+        *defaultArgs({'headless': True}),
+        *launch_args(),
+        f'--remote-debugging-port={port}',
+        f'--user-data-dir={profile}',
+    ]
+    return await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+
+def terminate_process(process):
+    """Kill a spawned browser; safe on an already exited process."""
+    if process is None or getattr(process, 'returncode', None) is not None:
+        return
+    try:
+        process.kill()
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def remove_profile(profile):
+    """Remove a temporary browser profile; only ever called in a worker thread."""
+    if profile is None:
+        return
+    for _attempt in range(20):
+        if not Path(profile).exists():
+            return
+        shutil.rmtree(profile, ignore_errors=True)
+        if not Path(profile).exists():
+            return
+        time.sleep(0.05)
+
+
+class SpawnedBrowserProcess:
+    """``browser_healthy``/``_shutdown_browser`` only need ``poll`` and ``kill``."""
+
+    def __init__(self, process, profile):
+        self.process = process
+        self.profile = profile
+
+    def poll(self):
+        return getattr(self.process, 'returncode', None)
+
+    def kill(self):
+        terminate_process(self.process)
+
+
 _DISCONNECT_MARKERS = (
     'target closed',
     'connection closed',
@@ -180,6 +339,11 @@ async def _shutdown_browser(browser, log):
             process.kill()
         except Exception as exc:
             log.warning(f'failed to kill screenshot browser process: {exc!r}')
+    profile = getattr(process, 'profile', None)
+    if profile is not None:
+        # A Chromium profile is thousands of small files; deleting it inline
+        # would block the shared loop for seconds on Windows.
+        await asyncio.to_thread(remove_profile, profile)
     if cancelled:
         raise asyncio.CancelledError
 
@@ -231,9 +395,10 @@ async def _close_quietly(target, log):
 class ScreenshotBrowserPool:
     """Lazily launched, reused Chromium with isolated per-capture contexts."""
 
-    def __init__(self, launcher=None, connector=None):
+    def __init__(self, launcher=None, connector=None, spawner=None):
         self._launch = launcher or default_launch
         self._connect = connector or default_connect
+        self._spawn = spawner or spawn_chromium
         self._custom_launcher = launcher is not None
         self.logger = logger
         self._browser = None
@@ -278,8 +443,51 @@ class ScreenshotBrowserPool:
     async def _launch_browser(self):
         # An injected launcher keeps full control of its own flags; the real
         # pyppeteer launch also gets the cheap Windows defaults.
+        if not self._custom_launcher:
+            browser = await self._launch_without_blocking()
+            if browser is not None:
+                return browser
         args = list(LAUNCH_ARGS) if self._custom_launcher else launch_args()
         return await self._launch(**dict(LAUNCH_OPTIONS, args=args))
+
+    async def _launch_without_blocking(self):
+        """Start the browser ourselves so the shared loop never blocks.
+
+        ``pyppeteer.launch`` is not usable from NoneBot's single asyncio loop: it
+        waits for the DevTools endpoint with a blocking ``urlopen``/``sleep``
+        loop capped at 30 s and deletes the profile with ``shutil.rmtree``.  A
+        slow start therefore froze the whole process -- including the uvicorn
+        that was serving the page being screenshotted -- for tens of seconds.
+        Here the process is spawned with an explicit DevTools port, the endpoint
+        is awaited with real ``await`` calls, and pyppeteer only ``connect``s to
+        an already listening WebSocket URL (no blocking wait left).
+        """
+        executable = browser_executable()
+        if executable is None:
+            return None
+        port = _free_loopback_port()
+        profile = Path(tempfile.mkdtemp(prefix='csbot-shot-'))
+        deadline = time.monotonic() + launch_timeout_seconds()
+        try:
+            process = await self._spawn(port, profile, executable)
+        except BaseException:
+            await asyncio.to_thread(remove_profile, profile)
+            raise
+        try:
+            endpoint = await devtools_endpoint(port, process, deadline)
+            browser = await self._connect(browserWSEndpoint=endpoint)
+        except BaseException:
+            terminate_process(process)
+            await asyncio.to_thread(remove_profile, profile)
+            raise
+        # ``browser.process`` (a read-only property over ``_process``) is what
+        # browser_healthy()/_shutdown_browser() inspect for the live process.
+        wrapper = SpawnedBrowserProcess(process, profile)
+        try:
+            browser.process = wrapper
+        except (AttributeError, TypeError):
+            browser._process = wrapper
+        return browser
 
     async def _launch_shared(self):
         """Reuse a configured CDP browser when possible, else launch locally."""

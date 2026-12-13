@@ -141,6 +141,10 @@ class StateStore:
           seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
           payload TEXT NOT NULL, created_at REAL NOT NULL, bytes INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id,seq);
+        -- Covering index for the byte-budget aggregate in events.prune(): the
+        -- bare `sum(bytes)` used to scan every row (24 s on a 1.27 M-row / 180 MB
+        -- table), blocking the shared asyncio loop on the first AI turn.
+        CREATE INDEX IF NOT EXISTS run_events_bytes ON run_events(bytes);
         CREATE TABLE IF NOT EXISTS run_images (
           id TEXT PRIMARY KEY,run_id TEXT NOT NULL,digest TEXT NOT NULL,caption TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ai_usage (

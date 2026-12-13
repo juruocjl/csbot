@@ -30,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import BaseModel, Field
 from ai_runtime.screenshot_browser import close_screenshot_browser, screenshot_browser
+from ai_runtime import screenshot_nav
 from ..major_hw.playoff_homework import (
     PLAYOFF_CATEGORIES,
     PLAYOFF_CATEGORY_SLOTS,
@@ -321,7 +322,9 @@ async def get_screenshot(path: str, token: str, width:int = 1000) -> bytes | Non
         final_path = path
         if "hideSidebar=" not in final_path:
             final_path = f"{final_path}&hideSidebar=True" if "?" in final_path else f"{final_path}?hideSidebar=True"
-        await page.goto(f"{LOCAL_URL}{final_path}", waitUntil='networkidle0')
+        await screenshot_nav.navigate_for_capture(
+            page, f"{LOCAL_URL}{final_path}",
+            timeout_ms=screenshot_nav.nav_timeout_ms(os.environ), log=logger)
 
         if path.split('?')[0].startswith('/schedule'):
             await page.waitForSelector('[data-schedule-ready="true"]', timeout=15000)
