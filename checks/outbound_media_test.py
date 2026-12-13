@@ -362,6 +362,16 @@ class RewriteTests(unittest.TestCase):
                  CS_OUTBOUND_IMAGE_URL_BASE="",):
             self.assertFalse(self.media.Settings.from_env().rewriting)
 
+    def test_loopback_base_url_keeps_same_host_downloads_off_the_tunnel(self):
+        raw = png(4096)
+        with env(CS_OUTBOUND_IMAGE_URL_ENABLE=None,
+                 CS_OUTBOUND_IMAGE_URL_BASE="http://127.0.0.1:8888",
+                 CS_OUTBOUND_IMAGE_MIN_BYTES="1024"):
+            result = self.media.rewrite_outbound_message([image_segment(raw)])
+        url = result[0]["data"]["file"]
+        self.assertTrue(url.startswith("http://127.0.0.1:8888/api/outbound-media/"), url)
+        self.assertEqual(self.media.lookup(filename_of(url))[0], raw)
+
     def test_env_defaults_and_clamping(self):
         keys = ("CS_OUTBOUND_IMAGE_URL_ENABLE", "CS_OUTBOUND_IMAGE_URL_BASE",
                 "CS_OUTBOUND_IMAGE_MIN_BYTES", "CS_OUTBOUND_IMAGE_TTL_SECONDS",

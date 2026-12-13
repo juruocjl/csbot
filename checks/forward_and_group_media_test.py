@@ -27,6 +27,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT))
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11.exception import NetworkError
 from PIL import Image
 from sqlalchemy.sql.elements import TextClause
 
@@ -230,6 +231,15 @@ class SendBot:
         return {"message_id": 4343}
 
 
+class TimeoutBot(SendBot):
+    """模拟 OneBot 反向 WS 30s 超时：请求可能已被上游处理。"""
+
+    async def call_api(self, api, **kwargs):
+        if api != "send_group_forward_msg":
+            raise AssertionError(f"unexpected api {api}")
+        raise NetworkError("WebSocket call api send_group_forward_msg timeout")
+
+
 class ForwardSendTest(unittest.IsolatedAsyncioTestCase):
     async def test_long_text_uses_forward_with_card_meta(self):
         bot = SendBot()
@@ -265,22 +275,32 @@ class ForwardSendTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.direct_calls), 1)
         self.assertEqual(str(bot.direct_calls[0][1]).strip(), text.strip())
 
-    async def test_prompt_and_image_nodes(self):
+    async def test_images_are_never_put_into_forward_nodes(self):
         bot = SendBot()
         buffer = BytesIO()
         Image.new("RGB", (8, 8), "red").save(buffer, format="PNG")
         segment = MessageSegment.image(buffer.getvalue())
         text = "正文" * 250
-        ok, _ = await FORWARD.send_long_group_text(
+        ok, result = await FORWARD.send_long_group_text(
             bot, "123", text, title="CSBot AI 回复", node_nickname="CSBot AI",
             prompt_text="用户提问", prompt_user_id="456", always_forward=True,
             extra_image_segments=[segment])
-        self.assertTrue(ok)
-        nodes = list(bot.forward_calls[0]["messages"])
-        self.assertEqual(nodes[0].data["nickname"], "用户提问")
-        self.assertEqual(nodes[0].data["user_id"], "456")
-        self.assertEqual(nodes[-1].data["nickname"], "CSBot AI 配图")
-        self.assertIn("image", str(nodes[-1].data["content"]))
+        # 含图不再进合并转发，交给直发兜底；这里不产生任何转发调用。
+        self.assertFalse(ok)
+        self.assertIsNone(result)
+        self.assertFalse(bot.forward_calls)
+
+    async def test_image_fallback_still_sends_captioned_image_directly(self):
+        bot = SendBot()
+        buffer = BytesIO()
+        Image.new("RGB", (8, 8), "red").save(buffer, format="PNG")
+        segment = MessageSegment.image(buffer.getvalue())
+        result = await FORWARD.send_or_forward_group_text(
+            bot, "123", "正文" * 250, title="CSBot AI 回复",
+            prompt_text="用户提问", extra_image_segments=[segment])
+        self.assertEqual(result["message_id"], 4343)
+        self.assertFalse(bot.forward_calls)
+        self.assertIn("image", str(bot.direct_calls[0][1]))
 
     async def test_short_text_returns_false_when_forced_off(self):
         bot = SendBot()
@@ -314,6 +334,67 @@ class ForwardSendTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("at", str(direct))
         self.assertEqual(direct[0].data["qq"], "456")
         self.assertIn("行7", str(direct))
+
+    async def test_forward_timeout_never_falls_back_to_double_send(self):
+        bot = TimeoutBot()
+        text = "\n".join(f"行{i} " + "很长的内容" * 40 for i in range(8))
+        with self.assertRaises(FORWARD.ForwardDeliveryUnknown):
+            await FORWARD.send_long_group_text(bot, "123", text, title="CSBot 日报")
+        # 直接返回 unknown，不能再直发一份。
+        result = await FORWARD.send_or_forward_group_text(bot, "123", text, title="CSBot 日报")
+        self.assertEqual(result, {"message_id": None, "delivery": "unknown"})
+        self.assertFalse(bot.direct_calls)
+
+
+class DirectImageReplyTest(unittest.IsolatedAsyncioTestCase):
+    """含图回复走直发：保序、保原图字节、GIF 不拆帧、不刷屏。"""
+
+    def _segment(self, fmt: str = "PNG") -> MessageSegment:
+        buffer = BytesIO()
+        Image.new("RGB", (8, 8), "blue").save(buffer, format=fmt)
+        return MessageSegment.image(buffer.getvalue())
+
+    async def test_images_are_sent_directly_in_order_with_captions(self):
+        bot = SendBot()
+        gif = MessageSegment.image(b"GIF89a" + b"\x00" * 64)
+        png = self._segment()
+        prefix = MessageSegment.at("456") + " "
+        result = await FORWARD.send_group_image_reply(
+            bot, "123", "按榜单顺序发十张", images=[(gif, "第 1 名"), (png, "第 2 名")],
+            prefix=prefix)
+        self.assertEqual(result["message_id"], 4343)
+        self.assertFalse(bot.forward_calls)
+        self.assertEqual(len(bot.direct_calls), 1)
+        message = bot.direct_calls[0][1]
+        rendered = str(message)
+        self.assertLess(rendered.index("第 1 名"), rendered.index("第 2 名"))
+        self.assertIn("按榜单顺序发十张", rendered)
+        # 原始 GIF 字节没有重编码（base64 原样透传），帧序列不会丢。
+        self.assertIn(gif.data["file"], rendered)
+
+    async def test_long_text_is_split_but_images_stay_in_last_message(self):
+        bot = SendBot()
+        text = "\n".join("第%d段 " % i + "内容" * 400 for i in range(4))
+        await FORWARD.send_group_image_reply(
+            bot, "123", text, images=[(self._segment(), "配图")], chunk_chars=1500)
+        self.assertGreaterEqual(len(bot.direct_calls), 2)
+        rendered = [str(message) for _, message in bot.direct_calls]
+        self.assertIn("第0段", rendered[0])
+        self.assertIn("第3段", rendered[-1])
+        self.assertIn("配图", rendered[-1])
+        self.assertIn("image", rendered[-1])
+        # 每段都不超过上限（分段函数保证不丢字）。
+        for chunk in FORWARD.split_text_for_direct(text, max_chars=1500):
+            self.assertLessEqual(len(chunk), 1500)
+
+    async def test_notes_are_kept_and_no_forward_api_is_used(self):
+        bot = SendBot()
+        await FORWARD.send_group_image_reply(
+            bot, "123", "说明", images=[(self._segment(), "")],
+            notes=["待发送的原图已淘汰，未发送低清替代图。"])
+        message = str(bot.direct_calls[0][1])
+        self.assertIn("待发送的原图已淘汰", message)
+        self.assertIn("image", message)
 
 
 class EmphasisAndArchiveTest(unittest.TestCase):

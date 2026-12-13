@@ -66,6 +66,15 @@ def _debug(message: str) -> None:
         pass
 
 
+def _info(message: str) -> None:
+    try:
+        from nonebot import logger
+
+        logger.info(message)
+    except Exception:  # pragma: no cover
+        pass
+
+
 def _env_int(name: str, default: int, *, minimum: int) -> int:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -374,6 +383,10 @@ def register_routes(app) -> None:
     先注册 HEAD、再注册 GET：框架一旦把 HEAD 自动补进 GET 路由，GET 在前就会被
     截走并回一整个响应体；当前 FastAPI 版本不会，但这个顺序对两种行为都安全。
     """
+    settings = Settings.from_env()
+    # 启动时打印一次生效值：同机却仍显示公网域名时，就是漏配
+    # CS_OUTBOUND_IMAGE_URL_BASE（会绕回隧道并触发 30s 超时）。
+    _info(f"出站大图外链: enabled={settings.enabled} base={settings.base_url or '(disabled)'}")
     route = f"{ROUTE_PREFIX}{{filename}}"
 
     @app.head(route, include_in_schema=False)

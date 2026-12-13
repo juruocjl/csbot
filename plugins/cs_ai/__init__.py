@@ -14,9 +14,10 @@ from ..utils import async_session_factory, get_session
 from ..utils.forward import (
     DEFAULT_FORWARD_MIN_CHARS,
     DEFAULT_FORWARD_MIN_LINES,
+    ForwardDeliveryUnknown,
     should_forward_text,
     split_text_for_forward,
-    send_group_forward_nodes,
+    send_group_image_reply,
     send_long_group_text,
 )
 
@@ -88,8 +89,9 @@ runtime_config.register_default("cs_ai_persona", "auto")
 GROUP_RANKING_RESULT_LIMIT = 10
 AI_FORWARD_MIN_CHARS = DEFAULT_FORWARD_MIN_CHARS
 AI_FORWARD_MIN_LINES = DEFAULT_FORWARD_MIN_LINES
-# 4 张及以上配图一律走合并转发：直发多图在 QQ 群里容易刷屏/被折叠。
-AI_FORWARD_MIN_IMAGES = 4
+# 含图回复一律直发（合段图文），只有纯长文本才走合并转发。llbot 的合并转发
+# 会把节点先实发到 Bot 私聊再转群，卡片内图片跨会话失效（实测 10 张全部
+# “加载失败”）；直发原始字节不受影响，GIF 也保留全部帧。
 
 MARKDOWN_PATTERN = re.compile(
     r"(^\s{0,3}#{1,6}\s+)|"
@@ -291,13 +293,11 @@ async def _send_ai_forward_result(
     *,
     prompt: str | None = None,
     prompt_user_id: str | None = None,
-    extra_image_segments: list[MessageSegment | Message] | None = None,
 ) -> bool:
-    """长文/图文回复统一走合并转发；只在这里尝试，失败由调用方回退直发。"""
+    """纯长文回复走合并转发；只在这里尝试，结果不确定时由调用方停止兜底。"""
     ok, _ = await send_long_group_text(
         bot, group_id, text, title="CSBot AI 回复", node_nickname="CSBot AI",
-        prompt_text=prompt, prompt_user_id=prompt_user_id,
-        extra_image_segments=extra_image_segments, always_forward=True,
+        prompt_text=prompt, prompt_user_id=prompt_user_id, always_forward=True,
         render_segment=_render_at_segments)
     return ok
 
@@ -1266,38 +1266,40 @@ async def ai_ask2(
                 ))
         except FileNotFoundError:
             image_notes.append('待发送的原图已淘汰，未发送低清替代图。')
+    if image_items:
+        # 含图回复一律直发：合并转发卡片里的图片会先落在 Bot 私聊再转群，
+        # 群内必然“加载失败”。按原顺序合段直发，原始字节/GIF 帧不变。
+        prefix = Message()
+        if msg2id is not None:
+            prefix += MessageSegment.reply(msg2id)
+        prefix += MessageSegment.at(uid) + " "
+        direct_images: list[tuple[Message | MessageSegment, str]] = []
+        for segment, caption in image_items:
+            direct_images.append((segment, caption if caption and caption not in ai_text else ""))
+        await send_group_image_reply(
+            bot, group_id, ai_text, images=direct_images, prefix=prefix,
+            render_segment=_render_at_segments, notes=image_notes)
+        return None
+
     forward_text = ai_text
     if image_notes:
         forward_text = ai_text + "\n" + "\n".join(image_notes)
-    if _should_forward_ai_result(ai_text) or len(image_items) >= AI_FORWARD_MIN_IMAGES:
-        # 长文，或 ≥4 张配图：统一合并转发，每个配图节点自带 caption + 图。
-        forward_images: list[Message | MessageSegment] = []
-        for segment, caption in image_items:
-            if caption:
-                forward_images.append(Message([MessageSegment.text(caption), segment]))
-            else:
-                forward_images.append(segment)
+    if _should_forward_ai_result(ai_text):
+        # 纯长文本才走合并转发。
         sent_forward = False
         try:
             sent_forward = await _send_ai_forward_result(
-                bot,
-                group_id_from_sid(sid),
-                forward_text,
-                prompt=text,
-                prompt_user_id=uid,
-                extra_image_segments=forward_images,
-            )
+                bot, group_id, forward_text, prompt=text, prompt_user_id=uid)
+        except ForwardDeliveryUnknown:
+            # 超时后上游可能已送达，再直发会双发；保留本次不重复。
+            return None
         except Exception as e:
             logger.warning(f"prepare ai forward result failed: {e}")
         if sent_forward:
             return None
 
-    # 常规群消息回退路径：转发失败，或短文 + 1~3 张图直发，绝不再重复发一条。
+    # 常规群消息回退路径：短文直发，绝不再重复发一条。
     ai_message = _render_at_segments(ai_text)
-    for segment, caption in image_items:
-        if caption and caption not in ai_text:
-            ai_message += f"\n{caption}"
-        ai_message += segment
     if image_notes:
         ai_message += "\n" + "\n".join(image_notes)
 

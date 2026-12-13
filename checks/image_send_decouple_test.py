@@ -746,7 +746,7 @@ class ForwardSegmentCompatibilityTest(unittest.IsolatedAsyncioTestCase):
         self.Message = Message
         self.MessageSegment = MessageSegment
 
-    def test_caption_message_and_plain_segment_nodes(self):
+    def test_caption_message_and_plain_segment_never_enter_a_forward(self):
         bot = _SendBot()
         image = self.MessageSegment.image(png_bytes())
         captioned = self.Message([
@@ -757,13 +757,15 @@ class ForwardSegmentCompatibilityTest(unittest.IsolatedAsyncioTestCase):
             bot, "123", "正文" * 250, title="CSBot AI 回复", node_nickname="CSBot AI",
             prompt_text="用户提问", prompt_user_id="456", always_forward=True,
             extra_image_segments=[captioned, image]))
-        self.assertTrue(ok)
-        nodes = list(bot.forward_calls[0]["messages"])
-        captioned_node, plain_node = nodes[-2], nodes[-1]
-        self.assertEqual(captioned_node.data["nickname"], "CSBot AI 配图")
-        self.assertIn("每月胜率", str(captioned_node.data["content"]))
-        self.assertIn("image", str(captioned_node.data["content"]))
-        self.assertIn("image", str(plain_node.data["content"]))
+        self.assertFalse(ok)
+        self.assertFalse(bot.forward_calls)
+        result = asyncio.run(self.forward.send_or_forward_group_text(
+            bot, "123", "正文" * 250, title="CSBot AI 回复",
+            extra_image_segments=[captioned, image]))
+        self.assertEqual(result["message_id"], 4343)
+        sent = str(bot.direct_calls[0][1])
+        self.assertIn("每月胜率", sent)
+        self.assertIn("image", sent)
 
     def test_short_direct_path_accepts_mixed_segments(self):
         bot = _SendBot()
@@ -779,28 +781,28 @@ class ForwardSegmentCompatibilityTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CsAiWiringTest(unittest.TestCase):
-    """The QQ plugin keeps the merge-forward contract wired to the new rules."""
+    """含图回复只能走直发；合并转发的图片卡片会跨会话裂图。"""
 
     def setUp(self):
         self.source = (REPO / "plugins" / "cs_ai" / "__init__.py").read_text(encoding="utf-8")
 
-    def test_four_or_more_images_force_a_merged_forward(self):
-        self.assertIn("AI_FORWARD_MIN_IMAGES = 4", self.source)
-        self.assertIn(
-            "_should_forward_ai_result(ai_text) or len(image_items) >= AI_FORWARD_MIN_IMAGES",
-            self.source,
-        )
+    def test_image_replies_never_use_a_merged_forward(self):
+        self.assertNotIn("AI_FORWARD_MIN_IMAGES", self.source)
+        self.assertIn("if image_items:", self.source)
+        self.assertIn("await send_group_image_reply(", self.source)
+        self.assertNotIn("len(image_items) >=", self.source)
 
-    def test_captions_ride_inside_their_forward_nodes(self):
+    def test_forward_timeout_is_not_retried_as_a_direct_send(self):
+        self.assertIn("except ForwardDeliveryUnknown:", self.source)
+        self.assertIn("return None", self.source)
+
+    def test_captions_stay_with_their_direct_images(self):
         self.assertIn(
-            "Message([MessageSegment.text(caption), segment])", self.source)
+            "caption if caption and caption not in ai_text else \"\"", self.source)
 
     def test_short_reply_prefixes_the_caption_and_keeps_order(self):
-        self.assertIn("if caption and caption not in ai_text:", self.source)
-        self.assertIn(
-            "'SELECT digest, caption FROM run_images WHERE run_id=? ORDER BY rowid'",
-            self.source,
-        )
+        self.assertIn("'SELECT digest, caption FROM run_images WHERE run_id=? ORDER BY rowid'",
+                      self.source)
         self.assertIn("待发送的原图已淘汰，未发送低清替代图。", self.source)
 
 
