@@ -9,6 +9,7 @@ import {configureMemory,sources,saveSummary,foundationalContext} from './layered
 import {registerProxyFetch} from './proxy-fetch.mjs';
 import {BROWSER_FETCH_TOOL_DEFINITION, validateBrowserFetchArgs, formatBrowserFetchOutput} from './browser-fetch.mjs';
 import {HTML_RENDER_TOOL_DEFINITION, validateHtmlRenderArgs, HTML_RENDER_MAX_CALLS_PER_TURN} from './html-render.mjs';
+import {ISSUE_REPORT_TOOL_DEFINITION, validateIssueReportArgs, ISSUE_REPORT_MAX_CALLS_PER_TURN} from './issue-report.mjs';
 import {Agent, Pool, ProxyAgent, setGlobalDispatcher} from 'undici';
 
 export const name = 'csbot-bridge';
@@ -294,11 +295,14 @@ export function apply(ctx) {
     // HTML rendering is a text-model capability that survives the fallback; it
     // is never part of offline memory maintenance.
     if(process.env.CSBOT_HTML_RENDER_ENABLED!=='0' && !req.memoryOnly)allow.add('render_html_image');
+    // Asynchronous maintainer reports stay available on every managed turn;
+    // the host answers "channel not configured" as a normal tool result.
+    allow.add('report_issue');
     // Text-only degradation: the host already refuses read_image for a turn
     // launched straight into fallback, and mid-turn steps are caught by the
     // runtime guard below because their schema was frozen before the switch.
     if(fallbackActive)allow.delete('read_image');
-    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0, htmlRenderCount=0;
+    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0, htmlRenderCount=0, issueReportCount=0;
     ctx.tools.guard(exec => {
       // Capability downgrade wins over the generic allowlist message so the
       // model gets an actionable, honest reason instead of silently looping.
@@ -367,6 +371,14 @@ export function apply(ctx) {
         }
         if (++htmlRenderCount > HTML_RENDER_MAX_CALLS_PER_TURN)
           return `HTML render budget exhausted (at most ${HTML_RENDER_MAX_CALLS_PER_TURN} renders per turn).`;
+      }
+      if (exec.name === 'report_issue') {
+        // Validate first: malformed calls must not consume the two-report
+        // budget, matching the host-side runner check.
+        try { validateIssueReportArgs(exec.arguments); }
+        catch (error) { return String(error?.message || error); }
+        if (++issueReportCount > ISSUE_REPORT_MAX_CALLS_PER_TURN)
+          return `Issue report budget exhausted (at most ${ISSUE_REPORT_MAX_CALLS_PER_TURN} reports per turn).`;
       }
       if (++toolCount > 40) return 'Tool budget exhausted. Answer with available evidence.';
       if(exec.name==='web_search' && ++searchCount>3)return 'Search budget exhausted. Use the sources already returned or acknowledge uncertainty.';
@@ -467,6 +479,15 @@ export function apply(ctx) {
           const resolved=safeRealpath(path);
           if(resolved)allowedImages.add(resolved);
         }
+        return reply.result;
+      },
+    });
+    if(allow.has('report_issue')) ctx.tools.register({
+      ...ISSUE_REPORT_TOOL_DEFINITION,
+      output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
+      async execute(args) {
+        const normalized=validateIssueReportArgs(args);
+        const reply=await rpc('report_issue',normalized);
         return reply.result;
       },
     });

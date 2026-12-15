@@ -23,6 +23,7 @@ import {
 import {registerProxyFetch} from './proxy-fetch.mjs';
 import {BROWSER_FETCH_TOOL_DEFINITION, validateBrowserFetchArgs, formatBrowserFetchOutput} from './browser-fetch.mjs';
 import {HTML_RENDER_TOOL_DEFINITION, validateHtmlRenderArgs, HTML_RENDER_MAX_CALLS_PER_TURN} from './html-render.mjs';
+import {ISSUE_REPORT_TOOL_DEFINITION, validateIssueReportArgs, ISSUE_REPORT_MAX_CALLS_PER_TURN} from './issue-report.mjs';
 import {Agent, Pool, ProxyAgent, setGlobalDispatcher} from 'undici';
 
 export const name = 'csbot-daemon-bridge';
@@ -200,6 +201,9 @@ class TurnState {
     if (this.imageGenEnabled && !this.fallbackActive) this.allow.add('generate_image');
     if (this.imageSendEnabled) this.allow.add('send_image');
     if (this.htmlRenderEnabled) this.allow.add('render_html_image');
+    // Asynchronous maintainer reports stay available on every managed turn;
+    // the host answers "channel not configured" as a normal tool result.
+    this.allow.add('report_issue');
     if (this.fallbackActive) this.allow.delete('read_image');
     this.allowedFiles = new Set((request.readPaths ?? []).map(path => {
       try { return normalizePathKey(realpathSync(path)); } catch { return null; }
@@ -214,6 +218,7 @@ class TurnState {
     this.imageGenCount = 0;
     this.imageSendCount = 0;
     this.htmlRenderCount = 0;
+    this.issueReportCount = 0;
     this.inputEvidence = this.remember ? [{id: 'request:' + randomUUID(), kind: 'user', text: this.text}] : [];
     this.runtimeSupplement = '';
     this.hadSteer = false;
@@ -655,6 +660,14 @@ export function apply(ctx) {
       if (++turn.htmlRenderCount > HTML_RENDER_MAX_CALLS_PER_TURN)
         return `HTML render budget exhausted (at most ${HTML_RENDER_MAX_CALLS_PER_TURN} renders per turn).`;
     }
+    if (exec.name === 'report_issue') {
+      // Validate first: malformed calls must not consume the two-report
+      // budget, matching the host-side runner check.
+      try { validateIssueReportArgs(exec.arguments); }
+      catch (error) { return String(error?.message || error); }
+      if (++turn.issueReportCount > ISSUE_REPORT_MAX_CALLS_PER_TURN)
+        return `Issue report budget exhausted (at most ${ISSUE_REPORT_MAX_CALLS_PER_TURN} reports per turn).`;
+    }
     if (++turn.toolCount > 40) return 'Tool budget exhausted. Answer with available evidence.';
     if (exec.name === 'web_search' && ++turn.searchCount > 3) return 'Search budget exhausted. Use the sources already returned or acknowledge uncertainty.';
     if (['web_search', 'web_fetch', 'web_fetch_proxy', 'web_fetch_browser'].includes(exec.name) && ++turn.webCount > 8) return 'Web budget exhausted.';
@@ -774,6 +787,20 @@ export function apply(ctx) {
       for (const path of reply.imageReadPaths ?? []) {
         try { turn.allowedImages.add(normalizePathKey(realpathSync(path))); } catch {}
       }
+      return reply.result;
+    },
+  });
+
+  // Asynchronous maintainer reports are registered once, like the other
+  // managed tools; the guard limits them to two valid calls per turn.
+  ctx.tools.register({
+    ...ISSUE_REPORT_TOOL_DEFINITION,
+    output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
+    async execute(args, exec) {
+      const turn = turnForAgent(exec.agent);
+      if (!turn) throw new Error('report_issue is only available to a managed CSBot turn.');
+      const normalized = validateIssueReportArgs(args);
+      const reply = await rpc(turn, 'report_issue', normalized);
       return reply.result;
     },
   });

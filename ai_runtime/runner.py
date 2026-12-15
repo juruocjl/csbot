@@ -30,6 +30,11 @@ from .html_render import (
     render_html_to_image,
     validate_html_render_request,
 )
+from .issue_report import (
+    MAX_ISSUE_REPORTS_PER_TURN,
+    report_issue,
+    validate_issue_report_request,
+)
 from .image_send import MAX_SEND_IMAGES_PER_TURN, prepare_send_images
 from .openai_support import (
     DEFAULT_IMAGE_MODEL,
@@ -1073,6 +1078,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             sent_image_bytes=0
             browser_fetch_calls=0
             html_render_calls=0
+            issue_report_calls=0
             # Capability stays off for memory-only turns and when the operator
             # disabled it; it survives a deepseek-flash fallback (text-only tool).
             browser_fetch_enabled=bool(not memory_only and env.get("CSBOT_WEB_ENABLED")=="1"
@@ -1088,7 +1094,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     if inspect.isawaitable(pending): await pending
                 except Exception: pass
             async def dispatch_rpc(event):
-                nonlocal generated_images, sent_images, sent_image_bytes, browser_fetch_calls, html_render_calls
+                nonlocal generated_images, sent_images, sent_image_bytes, browser_fetch_calls, html_render_calls, issue_report_calls
                 async with rpc_slots:
                     try:
                         if event['method']=='guard_output' and guard is not None:
@@ -1221,6 +1227,23 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 wait_ms=normalized['wait_ms'])
                             paths.add(value['file_path'])
                             _register_image_path(value['file_path'])
+                        elif event['method']=='report_issue':
+                            # Validate before spending one of the two reports:
+                            # strict-schema blank/null optionals normalize to
+                            # omitted, while malformed calls cost no budget.
+                            normalized=validate_issue_report_request(
+                                summary=event.get('summary'), details=event.get('details'),
+                                tool_name=event.get('tool_name'), severity=event.get('severity'))
+                            if issue_report_calls>=MAX_ISSUE_REPORTS_PER_TURN:
+                                raise ValueError(
+                                    'Issue report budget exhausted '
+                                    f'(at most {MAX_ISSUE_REPORTS_PER_TURN} reports per turn).')
+                            issue_report_calls+=1
+                            value=await asyncio.to_thread(
+                                report_issue,
+                                summary=normalized['summary'], details=normalized['details'],
+                                tool_name=normalized['tool_name'], severity=normalized['severity'],
+                                scope=scope, run_id=run_id or 'unknown')
                         elif event['method']=='web_fetch_browser':
                             # Second line of the shared web budget: the Node guard
                             # also counts all four web tools per turn.
