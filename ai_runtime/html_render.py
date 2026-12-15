@@ -594,12 +594,13 @@ async def render_html_to_image(
                 )
             except (OSError, ValueError):
                 inside_artifacts = False
-            if inside_artifacts:
-                # Authorized local artifact: reuse it directly and never delete it.
+            if inside_artifacts and source_path.suffix.lower() in {".html", ".htm"}:
+                # Authorized local HTML artifact: reuse it directly and never delete it.
                 temp_html = source_path.resolve()
             else:
-                # Copy into artifacts so relative assets resolve from a stable,
-                # browser-readable directory; the original is never deleted.
+                # Copy into artifacts under a .html filename so Chromium always
+                # parses it as text/html (even if the source was .txt) and relative
+                # assets resolve from a stable directory; the original is untouched.
                 temp_html = artifacts / f".render-{uuid.uuid4().hex}.html"
                 created_temp = True
                 temp_html.write_text(source_html, encoding="utf-8")

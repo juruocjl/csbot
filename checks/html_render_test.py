@@ -267,6 +267,17 @@ class RenderCoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.seen_url, source.resolve().as_uri())
         self.assertEqual(list(self.artifacts.glob(".render-*.html")), [])
 
+    async def test_non_html_suffix_artifact_is_copied_to_html_temp(self):
+        source = self.artifacts / "page.txt"
+        source.write_text(SAMPLE_HTML, encoding="utf-8")
+        page = StubPage(heights=[1500], screenshot=png_bytes(750, 1500), read_file=True)
+        result = await self.render(page, html_path=source)
+        self.assertTrue(result["ok"])
+        self.assertTrue(source.is_file())
+        self.assertNotEqual(page.seen_url, source.resolve().as_uri())
+        self.assertTrue(page.seen_url.endswith(".html"))
+        self.assertEqual(list(self.artifacts.glob(".render-*.html")), [])
+
     async def test_symlink_html_path_is_rejected(self):
         target = self.root / "target.html"
         target.write_text(SAMPLE_HTML, encoding="utf-8")
