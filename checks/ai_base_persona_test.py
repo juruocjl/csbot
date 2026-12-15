@@ -89,8 +89,9 @@ CORE_MARKERS = (
 # edit must be reviewed and this pin updated deliberately; the source-snapshot
 # sentence now describes the full Git HEAD export instead of a 15-file allowlist
 # (2026-12-06), so the pin moved with that reviewed change.  It moved again for
-# the QQ plain-text rule plus the get/generate → send_image decoupling.
-FISH_PROMPT_SHA256 = "3626e7ab94831e472afeee7785a986f6826ffac65fc227379ceda5ba572ff54e"
+# the QQ plain-text rule plus the get/generate → send_image decoupling, and for
+# the render_html_image (HTML → PNG long image) rule.
+FISH_PROMPT_SHA256 = "0e0c02c9ff156679294806d0450340193ea01be2937660b19d7c85e8a7db3f03"
 
 
 class AliasTest(unittest.TestCase):

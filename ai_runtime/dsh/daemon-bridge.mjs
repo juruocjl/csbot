@@ -22,6 +22,7 @@ import {
 } from './layered-memory.mjs';
 import {registerProxyFetch} from './proxy-fetch.mjs';
 import {BROWSER_FETCH_TOOL_DEFINITION, validateBrowserFetchArgs, formatBrowserFetchOutput} from './browser-fetch.mjs';
+import {HTML_RENDER_TOOL_DEFINITION, validateHtmlRenderArgs, HTML_RENDER_MAX_CALLS_PER_TURN} from './html-render.mjs';
 import {Agent, Pool, ProxyAgent, setGlobalDispatcher} from 'undici';
 
 export const name = 'csbot-daemon-bridge';
@@ -164,6 +165,10 @@ class TurnState {
     // Sending an already-authorized picture is independent of generating one and
     // survives the deepseek-flash fallback.
     this.imageSendEnabled = Boolean(request.imageSendEnabled);
+    // HTML rendering is likewise per-turn and survives the text-only fallback.
+    this.htmlRenderEnabled = request.htmlRenderEnabled !== undefined
+      ? Boolean(request.htmlRenderEnabled)
+      : (process.env.CSBOT_HTML_RENDER_ENABLED !== '0');
     this.compact = Boolean(request.compact);
     this.usageScene = String(request.usageScene || '');
     this.auxProvider = String(request.auxProvider || process.env.CSBOT_AUX_PROVIDER || this.provider);
@@ -194,6 +199,7 @@ class TurnState {
     if (this.browserFetchEnabled) this.allow.add('web_fetch_browser');
     if (this.imageGenEnabled && !this.fallbackActive) this.allow.add('generate_image');
     if (this.imageSendEnabled) this.allow.add('send_image');
+    if (this.htmlRenderEnabled) this.allow.add('render_html_image');
     if (this.fallbackActive) this.allow.delete('read_image');
     this.allowedFiles = new Set((request.readPaths ?? []).map(path => {
       try { return normalizePathKey(realpathSync(path)); } catch { return null; }
@@ -207,6 +213,7 @@ class TurnState {
     this.webCount = 0;
     this.imageGenCount = 0;
     this.imageSendCount = 0;
+    this.htmlRenderCount = 0;
     this.inputEvidence = this.remember ? [{id: 'request:' + randomUUID(), kind: 'user', text: this.text}] : [];
     this.runtimeSupplement = '';
     this.hadSteer = false;
@@ -433,7 +440,7 @@ export function apply(ctx) {
     if (turn.fallbackActive && turn.fallbackEnabled) {
       assembly.contexts.push({
         name: 'csbot-fallback-status',
-        text: `本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${turn.fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
+        text: `本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${turn.fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，render_html_image 渲染 HTML 长图与 send_image 仍可用，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
       });
     }
     return next();
@@ -555,8 +562,9 @@ export function apply(ctx) {
     turn.fallbackActive = true;
     turn.allow.delete('read_image');
     turn.allow.delete('generate_image');
-    // `send_image` deliberately survives: charts and already-authorized group
-    // images can still be delivered by the text-only fallback model.
+    // `send_image` and `render_html_image` deliberately survive: charts, HTML
+    // long images and already-authorized group images can still be produced and
+    // delivered by the text-only fallback model.
     if (turn.fallbackNotified) return;
     turn.fallbackNotified = true;
     turn.emit({
@@ -622,6 +630,30 @@ export function apply(ctx) {
         }
       }
       if (++turn.imageGenCount > 4) return 'Image generation budget exhausted (at most 4 images per turn).';
+    }
+    if (exec.name === 'render_html_image') {
+      // Validate the arguments and authorized HTML file before spending one of
+      // the six renders for this turn.
+      let normalized;
+      try { normalized = validateHtmlRenderArgs(exec.arguments); }
+      catch (error) { return String(error?.message || error); }
+      if (normalized.html_path !== undefined) {
+        let resolved;
+        try { resolved = normalizePathKey(realpathSync(resolve(turn.sessionWorkspace, normalized.html_path))); }
+        catch { return 'HTML file is unavailable.'; }
+        const roots = [turn.sessionWorkspace, turn.ownWorkspace].map(value => {
+          try { return normalizePathKey(realpathSync(value)); } catch { return normalizePathKey(resolve(value)); }
+        });
+        const within = roots.some(root => resolved === root || resolved.startsWith(root + sep));
+        if (!(within || turn.allowedFiles.has(resolved))) return 'HTML file is outside the authorized read-only workspace.';
+        try {
+          const info = statSync(resolved);
+          if (!info.isFile()) return 'HTML path is not a regular file.';
+          if (info.size > 1024 * 1024) return 'HTML file exceeds the 1 MiB render limit.';
+        } catch { return 'HTML file is unavailable.'; }
+      }
+      if (++turn.htmlRenderCount > HTML_RENDER_MAX_CALLS_PER_TURN)
+        return `HTML render budget exhausted (at most ${HTML_RENDER_MAX_CALLS_PER_TURN} renders per turn).`;
     }
     if (++turn.toolCount > 40) return 'Tool budget exhausted. Answer with available evidence.';
     if (exec.name === 'web_search' && ++turn.searchCount > 3) return 'Search budget exhausted. Use the sources already returned or acknowledge uncertainty.';
@@ -696,7 +728,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'send_image',
-    description: 'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
+    description: 'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, render_html_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
     parameters: {type: 'object', properties: {
       images: {
         type: 'array',
@@ -718,6 +750,24 @@ export function apply(ctx) {
       const turn = turnForAgent(exec.agent);
       if (!turn) throw new Error('send_image is only available to a managed CSBot turn.');
       const reply = await rpc(turn, 'send_image', {images: args.images});
+      for (const path of reply.readPaths ?? []) {
+        try { turn.allowedFiles.add(normalizePathKey(realpathSync(path))); } catch {}
+      }
+      for (const path of reply.imageReadPaths ?? []) {
+        try { turn.allowedImages.add(normalizePathKey(realpathSync(path))); } catch {}
+      }
+      return reply.result;
+    },
+  });
+
+  ctx.tools.register({
+    ...HTML_RENDER_TOOL_DEFINITION,
+    output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
+    async execute(args, exec) {
+      const turn = turnForAgent(exec.agent);
+      if (!turn) throw new Error('render_html_image is only available to a managed CSBot turn.');
+      const normalized = validateHtmlRenderArgs(args);
+      const reply = await rpc(turn, 'render_html_image', normalized);
       for (const path of reply.readPaths ?? []) {
         try { turn.allowedFiles.add(normalizePathKey(realpathSync(path))); } catch {}
       }

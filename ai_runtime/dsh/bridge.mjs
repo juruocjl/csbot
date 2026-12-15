@@ -8,6 +8,7 @@ import {prepareMemorySummary} from './memory-policy.mjs';
 import {configureMemory,sources,saveSummary,foundationalContext} from './layered-memory.mjs';
 import {registerProxyFetch} from './proxy-fetch.mjs';
 import {BROWSER_FETCH_TOOL_DEFINITION, validateBrowserFetchArgs, formatBrowserFetchOutput} from './browser-fetch.mjs';
+import {HTML_RENDER_TOOL_DEFINITION, validateHtmlRenderArgs, HTML_RENDER_MAX_CALLS_PER_TURN} from './html-render.mjs';
 import {Agent, Pool, ProxyAgent, setGlobalDispatcher} from 'undici';
 
 export const name = 'csbot-bridge';
@@ -174,7 +175,7 @@ export function apply(ctx) {
       if(memoryExec&&!req.memoryOnly){const foundation=await foundationalContext(memoryExec,req.text+' '+runtimeSupplement);assembly.contexts.push({name:'csbot-layered-memory',text:foundation});}
       if(fallbackActive&&fallbackEnabled&&!req.memoryOnly)assembly.contexts.push({
         name:'csbot-fallback-status',
-        text:`本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
+        text:`本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，render_html_image 渲染 HTML 长图与 send_image 仍可用，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
       });
       return next();
     },{global:true});
@@ -290,11 +291,14 @@ export function apply(ctx) {
     // Sending is a text-model capability and survives the deepseek-flash
     // fallback; only getting a *new* picture is disabled there.
     if(process.env.CSBOT_IMAGE_SEND_ENABLED==='1')allow.add('send_image');
+    // HTML rendering is a text-model capability that survives the fallback; it
+    // is never part of offline memory maintenance.
+    if(process.env.CSBOT_HTML_RENDER_ENABLED!=='0' && !req.memoryOnly)allow.add('render_html_image');
     // Text-only degradation: the host already refuses read_image for a turn
     // launched straight into fallback, and mid-turn steps are caught by the
     // runtime guard below because their schema was frozen before the switch.
     if(fallbackActive)allow.delete('read_image');
-    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0;
+    let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0, htmlRenderCount=0;
     ctx.tools.guard(exec => {
       // Capability downgrade wins over the generic allowlist message so the
       // model gets an actionable, honest reason instead of silently looping.
@@ -342,6 +346,27 @@ export function apply(ctx) {
           }
         }
         if (++imageGenCount > 4) return 'Image generation budget exhausted (at most 4 images per turn).';
+      }
+      if (exec.name === 'render_html_image') {
+        // Validate every argument and the authorized HTML file before spending
+        // one of the six renders for this turn.
+        let normalized;
+        try { normalized = validateHtmlRenderArgs(exec.arguments); }
+        catch (error) { return String(error?.message || error); }
+        if (normalized.html_path !== undefined) {
+          let resolved;
+          try { resolved = normalizePathKey(realpathSync(resolve(rootPath, normalized.html_path))); }
+          catch { return 'HTML file is unavailable.'; }
+          if (!(resolved === root || resolved.startsWith(root + sep) || allowedFiles.has(resolved)))
+            return 'HTML file is outside the authorized read-only workspace.';
+          try {
+            const info = statSync(resolved);
+            if (!info.isFile()) return 'HTML path is not a regular file.';
+            if (info.size > 1024 * 1024) return 'HTML file exceeds the 1 MiB render limit.';
+          } catch { return 'HTML file is unavailable.'; }
+        }
+        if (++htmlRenderCount > HTML_RENDER_MAX_CALLS_PER_TURN)
+          return `HTML render budget exhausted (at most ${HTML_RENDER_MAX_CALLS_PER_TURN} renders per turn).`;
       }
       if (++toolCount > 40) return 'Tool budget exhausted. Answer with available evidence.';
       if(exec.name==='web_search' && ++searchCount>3)return 'Search budget exhausted. Use the sources already returned or acknowledge uncertainty.';
@@ -399,7 +424,7 @@ export function apply(ctx) {
     });
     if(process.env.CSBOT_IMAGE_SEND_ENABLED==='1') ctx.tools.register({
       name:'send_image',
-      description:'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
+      description:'Send any already-authorized local image from this turn to the user with your reply (visible in the QQ group chat and on the web AI page). Sources: generate_image file_path, render_html_image file_path, execute_python csdata.artifact output, csdata.image(id), csdata.call("member_avatar", uid="QQ号"), download_group_file, read_forward, or an image recently sent in this same conversation. Accepts 1-10 images per call, sent in order, each with an optional caption. Supports PNG/JPEG/WEBP/GIF (animated GIFs keep all frames). Never pass a URL; never paste a local path in the reply text instead of sending. Max 10 images and 40 MiB total per turn.',
       parameters:{type:'object',properties:{
         images:{
           type:'array',
@@ -419,6 +444,22 @@ export function apply(ctx) {
       output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
       async execute(args) {
         const reply = await rpc('send_image',{images:args.images});
+        for (const path of reply.readPaths ?? []) {
+          try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
+        }
+        for (const path of reply.imageReadPaths ?? []) {
+          const resolved=safeRealpath(path);
+          if(resolved)allowedImages.add(resolved);
+        }
+        return reply.result;
+      },
+    });
+    if(allow.has('render_html_image')) ctx.tools.register({
+      ...HTML_RENDER_TOOL_DEFINITION,
+      output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
+      async execute(args) {
+        const normalized=validateHtmlRenderArgs(args);
+        const reply=await rpc('render_html_image',normalized);
         for (const path of reply.readPaths ?? []) {
           try {allowedFiles.add(normalizePathKey(realpathSync(path)));} catch {}
         }

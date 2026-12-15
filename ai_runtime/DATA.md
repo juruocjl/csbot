@@ -110,13 +110,15 @@ print(csdata.image("消息里[image:...]的ID"))
 
 画图前调用 `csdata.configure_plot()`，然后 `import matplotlib.pyplot as plt`，启用无显示器绘图和内置中文字体。用真实查询结果作图，说明时间范围、单位和样本数。
 
-可用 matplotlib 生成图表，再 `csdata.artifact("chart.png")` 导出。每文件最多 2 MiB、每脚本最多 8 个，仅 PNG/JPEG/TXT/CSV/JSON；文件名用英文字母、数字、下划线或短横线。工具返回宿主机只读路径，可用 read/read_image 复核。这些临时结果在该会话下一轮开始时清理；需要时重新计算。不要把脚本、数据库连接或内部路径放进普通群聊回复。
+可用 matplotlib 生成图表，再 `csdata.artifact("chart.png")` 导出。每文件最多 2 MiB、每脚本最多 8 个，仅 PNG/JPEG/TXT/CSV/JSON/HTML；文件名用英文字母、数字、下划线或短横线。工具返回宿主机只读路径，可用 read/read_image 复核。这些临时结果在该会话下一轮开始时清理；需要时重新计算。不要把脚本、数据库连接或内部路径放进普通群聊回复。
 
 需要把图实际交给用户时，必须再调用一次 `send_image` 并传入上一步返回的 `file_path`。`csdata.artifact(...)` 本身只导出本地文件（不存在 `send=True`），`artifacts` 里的路径可直接 `read_image` 复核或 `read` 检查；只有成功调用 `send_image` 才算发出。不要只回复本地文件路径，也不要在未成功发送时声称图已发出。
 
 需要生成创意插画、表情包、场景图或头像时，调用原生 `generate_image` 工具（`gpt-image-2.6-sunburst`）。它只生成或修改图片并落盘到本地 `file_path`，**不会自动发送**；返回 `delivered: false` 只表示已落盘，可先 `read_image` 复核或继续修改，要发给用户必须再调用 `send_image`。每轮最多生成 4 张（与发送预算相互独立）。
 
-需要把任意图片发给用户时，统一调用原生 `send_image` 工具：一次可传 1~10 张本地图片路径（按顺序发送）并附可选 `caption`（≤120 字），支持 PNG/JPEG/WEBP/GIF，动图保留全部帧，每轮最多 10 张、累计 ≤40 MiB。来源涵盖 `generate_image` 的 `file_path`、`execute_python` 的 `csdata.artifact` 产物、`csdata.image(id)` 的历史群图/表情/动图、`csdata.call('member_avatar', uid='QQ号')` 的头像、`download_group_file`/`read_forward` 取到的群文件与转发图，以及本会话近期已发过的图。严禁传 URL，严禁在正文里贴本地路径代替发送；只有 `send_image` 成功返回才算发出。数据可视化图表仍先 `execute_python` + `matplotlib` 生成，再 `send_image` 发送。
+需要制作手机竖版长图、年度总结、海报或 HTML 排版卡片时，调用原生 `render_html_image` 工具：传 `html` 字符串，或先用 `execute_python` 生成文件再 `csdata.artifact("xxx.html")` 导出并传本轮已授权的 `html_path`（两者二选一）。默认 750px 宽、`full_page` 长图，支持 CSS、内联 SVG、公网图片与 QQ 头像/群头像（如 `https://q1.qlogo.cn/g?b=qq&nk={QQ}&s=160`、`https://p.qlogo.cn/gh/{群号}/{群号}/640/`）、`data:` 与本轮本地产物；无域名白名单，外链图片请自行写好 `onerror` 兜底。它只把 PNG 落盘到本轮 `artifacts`（返回 `file_path`/尺寸/体积/图片加载统计），**不会自动发送**；可先 `read_image` 复核，再调用 `send_image` 发送，每轮最多 6 次渲染。
+
+需要把任意图片发给用户时，统一调用原生 `send_image` 工具：一次可传 1~10 张本地图片路径（按顺序发送）并附可选 `caption`（≤120 字），支持 PNG/JPEG/WEBP/GIF，动图保留全部帧，每轮最多 10 张、累计 ≤40 MiB。来源涵盖 `generate_image` 的 `file_path`、`render_html_image` 的 `file_path`、`execute_python` 的 `csdata.artifact` 产物、`csdata.image(id)` 的历史群图/表情/动图、`csdata.call('member_avatar', uid='QQ号')` 的头像、`download_group_file`/`read_forward` 取到的群文件与转发图，以及本会话近期已发过的图。严禁传 URL，严禁在正文里贴本地路径代替发送；只有 `send_image` 成功返回才算发出。数据可视化图表仍先 `execute_python` + `matplotlib` 生成，再 `send_image` 发送。
 
 改图或合成时传 `image_paths`（本轮已授权的本地图片路径，最多 8 张，禁传 URL）：改群聊图片先 `csdata.image(id)` 取 `full_path`（原图已淘汰时用 `thumbnail_path`）；改群成员头像或做多头像融合先 `csdata.call('member_avatar', uid='QQ号')` 取 `full_path`，`avatar_url` 只是地址不能当路径传；连续改图直接复用上一轮或上一步 `generate_image` 返回的 `file_path`（同群或同一网页会话内仍被授权，已淘汰不可读时如实说明）。单张走 `/images/edits` 的 `image` 字段、多张走 `image[]`；越权路径、符号链接、非图像字节和超过 8 张都会被直接拒绝。
 

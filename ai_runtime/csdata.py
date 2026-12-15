@@ -64,11 +64,11 @@ def configure_plot():
 
 
 def artifact(path, *, send=False, caption=""):
-    """Export a bounded PNG/JPEG/text/CSV/JSON result for this invocation."""
+    """Export a bounded PNG/JPEG/text/CSV/JSON/HTML result for this invocation."""
     file = Path(path)
     if file.is_symlink() or not file.is_file() or file.stat().st_size > 2*1024**2:
         raise ValueError("artifact must be a regular file <=2 MiB")
-    if file.suffix.lower() not in {".png",".jpg",".jpeg",".txt",".csv",".json"}:
+    if file.suffix.lower() not in {".png",".jpg",".jpeg",".txt",".csv",".json",".html"}:
         raise ValueError("unsupported artifact type")
     if send and file.suffix.lower() not in {'.png','.jpg','.jpeg'}:
         raise ValueError('Only PNG/JPEG can be submitted as chat images')

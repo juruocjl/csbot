@@ -334,7 +334,7 @@ class ScriptSandbox:
             if line.startswith("CSBOT_ARTIFACT:"):
                 value=json.loads(line.removeprefix("CSBOT_ARTIFACT:"))
                 filename=value["name"]
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}\.(png|jpg|jpeg|txt|csv|json)",filename):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}\.(png|jpg|jpeg|txt|csv|json|html)",filename):
                     raise ValueError("invalid artifact name")
                 data=base64.b64decode(value["data"],validate=True)
                 if len(data)>2*1024**2 or len(files)>=8:

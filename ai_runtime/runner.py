@@ -21,6 +21,15 @@ from .persona import TURN_STYLE_HINTS, build_system_prompt, resolve_base_persona
 from .source import source_snapshot
 from .usage import normalize_dsh_usage
 from .browser_fetch import fetch_page_with_browser
+from .html_render import (
+    DEFAULT_DEVICE_SCALE_FACTOR,
+    DEFAULT_WAIT_MS,
+    DEFAULT_WIDTH,
+    MAX_HTML_FILE_BYTES,
+    MAX_HTML_RENDERS_PER_TURN,
+    render_html_to_image,
+    validate_html_render_request,
+)
 from .image_send import MAX_SEND_IMAGES_PER_TURN, prepare_send_images
 from .openai_support import (
     DEFAULT_IMAGE_MODEL,
@@ -570,7 +579,7 @@ class _LocalRpcHost:
                     return self._reply(401,{"error":"unauthorized"})
                 try:
                     length=int(self.headers.get("Content-Length") or 0)
-                    if length<0 or length>1_000_000:
+                    if length<0 or length>2_000_000:
                         return self._reply(413,{"error":"too_large"})
                     body=json.loads(self.rfile.read(length) or b"{}")
                 except (ValueError,OSError):
@@ -606,7 +615,8 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
                            usage_events, fallback_state, breaker, route_mode, route_decision, probe_lease,
                            memory_scope_workspace, read_only_memory, diagnostics,
                            api_key, effective_api_key, original_model, model_endpoint,
-                           browser_fetch_enabled=False, image_send_enabled=False):
+                           browser_fetch_enabled=False, image_send_enabled=False,
+                           html_render_enabled=False):
     """Drive one turn against the resident DSH Web host over loopback HTTP.
 
     All host-side capabilities (Python sandbox, image generation, output guard)
@@ -679,6 +689,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
         "auxProvider": aux_provider, "auxModel": aux_model,
         "usageScene": usage_scene, "compact": compact,
         "browserFetchEnabled": bool(browser_fetch_enabled),
+        "htmlRenderEnabled": bool(html_render_enabled),
         "rpcUrl": rpc_host.url, "rpcToken": rpc_host.token,
     }
 
@@ -866,6 +877,10 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
     # generate_image budget. Memory-only turns and non-delivery channels stay off.
     image_send_enabled=bool(not memory_only and on_images is not None
                             and enable_image_send is not False)
+    # HTML → PNG rendering stays available during the text-only fallback; it is
+    # disabled only for offline memory maintenance or an explicit operator switch.
+    html_render_enabled=bool(not memory_only
+                             and os.getenv("CS_AI_HTML_RENDER_ENABLE","1").strip()!="0")
     try:
         if fallback_active:
             image_gen_enabled=False
@@ -924,7 +939,8 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     f"{effective_model}，以先保证回复可用。请如实告知用户当前模型已降级；"
                     "你没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过图片或已经生成图片。"
                     "机器人数据截图可改用 csdata.image(id) 读取文本 metadata；统计图表仍可用 execute_python + matplotlib；"
-                    "统计图表（execute_python）与历史群图仍可调用 send_image 发送，仅禁用 generate_image 与 read_image。"
+                    "统计图表（execute_python）与历史群图仍可调用 send_image 发送，render_html_image 渲染 HTML 长图仍可用"
+                    "（经 send_image 发送），仅禁用 generate_image 与 read_image。"
                     "本轮不要调用 generate_image 或 read_image。\n")
             env=_child_env(root)
             env.update({"DSH_HOME":str(root/"harness"),
@@ -996,6 +1012,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 env["CSBOT_IMAGE_GEN_ENABLED"]="1"
             if image_send_enabled:
                 env["CSBOT_IMAGE_SEND_ENABLED"]="1"
+            env["CSBOT_HTML_RENDER_ENABLED"]="1" if html_render_enabled else "0"
             if not memory_only: env.update(web_environment(effective_endpoint,effective_api_key,search_url=search_url,search_api_key=search_api_key))
             def _redact(value):
                 # Diagnostics are crash forensics only: neither side-channel keys nor
@@ -1055,6 +1072,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             sent_images=0
             sent_image_bytes=0
             browser_fetch_calls=0
+            html_render_calls=0
             # Capability stays off for memory-only turns and when the operator
             # disabled it; it survives a deepseek-flash fallback (text-only tool).
             browser_fetch_enabled=bool(not memory_only and env.get("CSBOT_WEB_ENABLED")=="1"
@@ -1070,7 +1088,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     if inspect.isawaitable(pending): await pending
                 except Exception: pass
             async def dispatch_rpc(event):
-                nonlocal generated_images, sent_images, sent_image_bytes, browser_fetch_calls
+                nonlocal generated_images, sent_images, sent_image_bytes, browser_fetch_calls, html_render_calls
                 async with rpc_slots:
                     try:
                         if event['method']=='guard_output' and guard is not None:
@@ -1151,6 +1169,58 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                     for idx,item in enumerate(prepared)
                                 ],
                             }
+                        elif event['method']=='render_html_image':
+                            if not html_render_enabled:
+                                raise ValueError('HTML rendering is not enabled')
+                            normalized=validate_html_render_request(
+                                html=event.get('html'),html_path=event.get('html_path'),
+                                width=event.get('width',DEFAULT_WIDTH),
+                                height=event.get('height'),
+                                full_page=event.get('full_page',True),
+                                device_scale_factor=event.get('device_scale_factor',DEFAULT_DEVICE_SCALE_FACTOR),
+                                wait_ms=event.get('wait_ms',DEFAULT_WAIT_MS))
+                            if html_render_calls>=MAX_HTML_RENDERS_PER_TURN:
+                                raise ValueError(
+                                    'HTML render budget exhausted '
+                                    f'(at most {MAX_HTML_RENDERS_PER_TURN} renders per turn).')
+                            html_path_value=normalized['html_path']
+                            if html_path_value is not None:
+                                # Fail-closed second check: reject URLs/symlinks and
+                                # accept only this turn's workspace or authorized
+                                # read paths as a regular UTF-8 HTML file <= 1 MiB.
+                                if str(html_path_value).lower().startswith(('http://','https://')):
+                                    raise ValueError('html_path must be a local file path, not a URL')
+                                target=Path(html_path_value)
+                                if not target.is_absolute():
+                                    target=workspace/html_path_value
+                                if _is_link(Path(target)):
+                                    raise ValueError('html_path must not be a symlink')
+                                try:
+                                    resolved=target.resolve(strict=True)
+                                except (OSError,ValueError):
+                                    raise ValueError('html_path is unavailable') from None
+                                allowed={workspace.resolve()}
+                                for item in paths:
+                                    try: allowed.add(Path(item).resolve())
+                                    except (OSError,ValueError): pass
+                                if not any(resolved==root or root in resolved.parents for root in allowed):
+                                    raise ValueError('html_path is outside the authorized workspace')
+                                try:
+                                    if not resolved.is_file() or resolved.stat().st_size>MAX_HTML_FILE_BYTES:
+                                        raise ValueError('html_path must be a readable regular file <= 1 MiB')
+                                except OSError:
+                                    raise ValueError('html_path is unavailable') from None
+                                html_path_value=str(resolved)
+                            html_render_calls+=1
+                            value=await render_html_to_image(
+                                artifacts_dir=workspace/'artifacts',
+                                html=normalized['html'],html_path=html_path_value,
+                                width=normalized['width'],height=normalized['height'],
+                                full_page=normalized['full_page'],
+                                device_scale_factor=normalized['device_scale_factor'],
+                                wait_ms=normalized['wait_ms'])
+                            paths.add(value['file_path'])
+                            _register_image_path(value['file_path'])
                         elif event['method']=='web_fetch_browser':
                             # Second line of the shared web budget: the Node guard
                             # also counts all four web tools per turn.
@@ -1193,7 +1263,8 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     api_key=api_key,effective_api_key=effective_api_key,
                     original_model=model,model_endpoint=endpoint,
                     browser_fetch_enabled=browser_fetch_enabled,
-                    image_send_enabled=image_send_enabled)
+                    image_send_enabled=image_send_enabled,
+                    html_render_enabled=html_render_enabled)
             profile=root/("memory-import-profile.json" if memory_only else "profile.json")
             profile.write_text(json.dumps(render_profile(env)))
             async with LIVE_SLOTS:
