@@ -75,37 +75,41 @@ export function validateHtmlRenderArgs(args) {
   const extra = Object.keys(args).filter(key => !ALLOWED_KEYS.has(key));
   if (extra.length)
     throw new Error(`render_html_image does not accept: ${extra.join(', ')}.`);
-  const hasHtml = args.html !== undefined;
-  const hasPath = args.html_path !== undefined;
+  const rawHtml = args.html;
+  const rawPath = args.html_path;
+  if (rawHtml !== undefined && rawHtml !== null && typeof rawHtml !== 'string')
+    throw new Error('render_html_image html must be a string.');
+  if (rawPath !== undefined && rawPath !== null && typeof rawPath !== 'string')
+    throw new Error('render_html_image html_path must be a string.');
+  // OpenAI strict-schema tool calls populate every optional parameter (e.g.
+  // html_path: "" or null when passing inline html), so blank/null means omitted.
+  const hasHtml = typeof rawHtml === 'string' && rawHtml.trim().length > 0;
+  const hasPath = typeof rawPath === 'string' && rawPath.trim().length > 0;
   if (hasHtml === hasPath)
     throw new Error('render_html_image requires exactly one of html or html_path.');
   const normalized = {};
   if (hasHtml) {
-    if (typeof args.html !== 'string' || !args.html.trim())
-      throw new Error('render_html_image requires a non-empty html string.');
-    if (Buffer.byteLength(args.html, 'utf8') > HTML_RENDER_MAX_BYTES)
+    if (Buffer.byteLength(rawHtml, 'utf8') > HTML_RENDER_MAX_BYTES)
       throw new Error(`render_html_image html must be at most ${HTML_RENDER_MAX_BYTES} UTF-8 bytes.`);
-    normalized.html = args.html;
+    normalized.html = rawHtml;
   } else {
-    if (typeof args.html_path !== 'string' || !args.html_path.trim())
-      throw new Error('render_html_image requires a non-empty html_path string.');
-    const path = args.html_path.trim();
+    const path = rawPath.trim();
     if (/^https?:\/\//i.test(path))
       throw new Error('render_html_image html_path must be a local file path, not a URL.');
     if (path.includes('\0'))
       throw new Error('render_html_image html_path contains an invalid character.');
     normalized.html_path = path;
   }
-  if (args.width !== undefined)
+  if (args.width !== undefined && args.width !== null)
     normalized.width = requireInteger(args.width, 'width', 320, 2400);
-  if (args.height !== undefined)
+  if (args.height !== undefined && args.height !== null)
     normalized.height = requireInteger(args.height, 'height', 200, 4000);
-  if (args.full_page !== undefined) {
+  if (args.full_page !== undefined && args.full_page !== null) {
     if (typeof args.full_page !== 'boolean')
       throw new Error('render_html_image full_page must be a boolean.');
     normalized.full_page = args.full_page;
   }
-  if (args.device_scale_factor !== undefined) {
+  if (args.device_scale_factor !== undefined && args.device_scale_factor !== null) {
     const value = args.device_scale_factor;
     if (typeof value !== 'number' || !Number.isFinite(value))
       throw new Error('render_html_image device_scale_factor must be a number.');
@@ -113,7 +117,7 @@ export function validateHtmlRenderArgs(args) {
       throw new Error('render_html_image device_scale_factor must be between 1 and 2.');
     normalized.device_scale_factor = value;
   }
-  if (args.wait_ms !== undefined)
+  if (args.wait_ms !== undefined && args.wait_ms !== null)
     normalized.wait_ms = requireInteger(args.wait_ms, 'wait_ms', 0, 5000);
   return normalized;
 }

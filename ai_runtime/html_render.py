@@ -190,24 +190,25 @@ def validate_html_render_request(*, html=None, html_path=None, width=DEFAULT_WID
     so an invalid call never spends the per-turn budget.  File bytes are checked
     here only for ``html``; reading ``html_path`` stays in the renderer.
     """
-    if (html is None) == (html_path is None):
+    if html is not None and not isinstance(html, str):
+        raise HtmlRenderError("html must be a non-empty string")
+    if html_path is not None and not isinstance(html_path, (str, Path)):
+        raise HtmlRenderError("html_path must be a local file path")
+    # Treat blank strings on the unused branch as omitted so OpenAI strict-schema
+    # callers (which emit html_path="" alongside html) pass cleanly.
+    has_html = isinstance(html, str) and bool(html.strip())
+    raw_path = (str(html_path) if isinstance(html_path, Path) else (html_path or "")).strip()
+    has_path = bool(raw_path)
+    if has_html == has_path:
         raise HtmlRenderError("Provide exactly one of html or html_path")
     normalized_html = None
     normalized_path = None
-    if html is not None:
-        if not isinstance(html, str) or not html.strip():
-            raise HtmlRenderError("html must be a non-empty string")
+    if has_html:
         if len(html.encode("utf-8")) > MAX_HTML_BYTES:
             raise HtmlRenderError(f"html exceeds {MAX_HTML_BYTES // 1024} KiB")
         normalized_html = html
     else:
-        if isinstance(html_path, Path):
-            raw_path = str(html_path)
-        elif isinstance(html_path, str):
-            raw_path = html_path.strip()
-        else:
-            raise HtmlRenderError("html_path must be a local file path")
-        if not raw_path or "\x00" in raw_path:
+        if "\x00" in raw_path:
             raise HtmlRenderError("html_path must be a non-empty local file path")
         if _URL_RE.match(raw_path):
             raise HtmlRenderError("html_path must be a local file path, not a URL")

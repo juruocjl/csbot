@@ -162,6 +162,13 @@ class RenderParamTest(unittest.TestCase):
         path_value = HR.validate_html_render_request(html_path=" page.html ")
         self.assertEqual(path_value["html_path"], "page.html")
         self.assertIsNone(path_value["html"])
+        # OpenAI strict schema populates the unused alternative with "".
+        strict_inline = HR.validate_html_render_request(html=SAMPLE_HTML, html_path="")
+        self.assertEqual(strict_inline["html"], SAMPLE_HTML)
+        self.assertIsNone(strict_inline["html_path"])
+        strict_file = HR.validate_html_render_request(html="   ", html_path="page.html")
+        self.assertIsNone(strict_file["html"])
+        self.assertEqual(strict_file["html_path"], "page.html")
 
     def test_constants_match_the_contract(self):
         self.assertEqual(HR.MAX_HTML_BYTES, 512 * 1024)
@@ -677,7 +684,9 @@ assert.deepEqual(validateHtmlRenderArgs({{html: '<h1>hi</h1>'}}), {{html: '<h1>h
 assert.deepEqual(validateHtmlRenderArgs({{html_path: '  artifacts/a.html  ', width: 750,
   full_page: true, device_scale_factor: 2, wait_ms: 0}}),
   {{html_path: 'artifacts/a.html', width: 750, full_page: true, device_scale_factor: 2, wait_ms: 0}});
-for (const bad of [null, [], {{}}, {{html: '', html_path: 'a.html'}}, {{html: '   '}},
+assert.deepEqual(validateHtmlRenderArgs({{html: '<h1>hi</h1>', html_path: ''}}), {{html: '<h1>hi</h1>'}});
+assert.deepEqual(validateHtmlRenderArgs({{html: '', html_path: 'a.html', width: null, height: null}}), {{html_path: 'a.html'}});
+for (const bad of [null, [], {{}}, {{html: '', html_path: ''}}, {{html: '   '}},
   {{html: 'x'.repeat(512 * 1024 + 1)}}, {{html_path: 'https://example.com/a.html'}},
   {{html: 'x', width: 319}}, {{html: 'x', width: 2401}}, {{html: 'x', height: 199}},
   {{html: 'x', height: 4001}}, {{html: 'x', full_page: 'yes'}},
