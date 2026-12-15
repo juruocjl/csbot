@@ -7,6 +7,7 @@ from nonebot import get_driver
 from nonebot import get_bot
 from nonebot.plugin import PluginMetadata
 from nonebot import logger
+from fastapi import HTTPException
 
 import time
 import asyncio
@@ -135,12 +136,32 @@ async def sendMatches(pwlist, gplist, faceitlist):
 
 db = DataManager()
 
+_STEAM_STATUS_CONSECUTIVE_FAILURES = 0
+_STEAM_STATUS_ALERT_THRESHOLD = 3
+
+
 @scheduler.scheduled_job("interval", minutes=1, id="cs_watcher_job")
 async def cs_watcher_job():
     """定时检查用户的游戏状态"""
+    global _STEAM_STATUS_CONSECUTIVE_FAILURES
     logger.info("执行游戏状态检查任务...")
     steamids = await db_val.get_all_steamid()
-    payload = await _fetch_steam_status_payload()
+    try:
+        payload = await _fetch_steam_status_payload()
+    except HTTPException as exc:
+        _STEAM_STATUS_CONSECUTIVE_FAILURES += 1
+        if _STEAM_STATUS_CONSECUTIVE_FAILURES < _STEAM_STATUS_ALERT_THRESHOLD:
+            logger.warning(
+                f"Steam 状态接口短暂异常（第 {_STEAM_STATUS_CONSECUTIVE_FAILURES}/"
+                f"{_STEAM_STATUS_ALERT_THRESHOLD} 次），跳过本轮: {exc.detail}"
+            )
+            return
+        raise
+    if _STEAM_STATUS_CONSECUTIVE_FAILURES > 0:
+        logger.info(
+            f"Steam 状态接口已恢复（此前连续异常 {_STEAM_STATUS_CONSECUTIVE_FAILURES} 次）"
+        )
+        _STEAM_STATUS_CONSECUTIVE_FAILURES = 0
     raw_data = payload.get("data", [])
     players_by_steamid: dict[str, dict] = {}
     if isinstance(raw_data, list):
