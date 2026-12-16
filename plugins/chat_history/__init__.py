@@ -136,6 +136,31 @@ class ParsedMessage:
     segment_types: list[str]
 
 
+@dataclass(frozen=True)
+class _IndexMessage:
+    """Detached message columns safe to use in a worker thread."""
+
+    record_id: int
+    user_id: str
+    timestamp: int
+    plain_text: str
+    reply_to_record_id: int | None
+    has_image: bool
+
+
+class _GroupIndexState:
+    """Per-group index coordinator: one running job plus coalesced live work."""
+
+    __slots__ = ("loop", "lock", "pending_lexicon", "pending_rebuild", "waiters")
+
+    def __init__(self, loop: Any) -> None:
+        self.loop = loop
+        self.lock = asyncio.Lock()
+        self.pending_lexicon: tuple[int, bool] | None = None
+        self.pending_rebuild: int | None = None
+        self.waiters = 0
+
+
 def _json_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -443,7 +468,7 @@ def parse_message_segments(segments: Iterable[Any]) -> ParsedMessage:
     )
 
 
-def _format_message(row: ChatMessageIndex, prefix: str | None = None) -> str:
+def _format_message(row: _IndexMessage, prefix: str | None = None) -> str:
     dt = datetime.fromtimestamp(row.timestamp).strftime("%Y-%m-%d %H:%M:%S")
     head = f"{dt} qq={row.user_id} mid={row.record_id}"
     if prefix:
@@ -459,7 +484,7 @@ def _short_text(text: str, limit: int = 220) -> str:
     return text[: limit - 1] + "..."
 
 
-def _message_lines(rows: Iterable[ChatMessageIndex], prefix: str | None = None) -> list[str]:
+def _message_lines(rows: Iterable[_IndexMessage], prefix: str | None = None) -> list[str]:
     return [_format_message(row, prefix=prefix) for row in rows if row.plain_text or row.has_image]
 
 
@@ -495,7 +520,7 @@ def _parse_time_bound(value: int | float | str | None, *, is_end: bool) -> int |
     raise ValueError(f"invalid time format: {value}; use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]")
 
 
-def _participants(rows: Iterable[ChatMessageIndex]) -> list[str]:
+def _participants(rows: Iterable[_IndexMessage]) -> list[str]:
     return sorted({row.user_id for row in rows})
 
 
@@ -609,7 +634,7 @@ async def _add_jieba_words_async(terms: Iterable[str]) -> None:
     await asyncio.to_thread(_add_jieba_words, tuple(terms))
 
 
-def _split_conversation_segments(rows: list[ChatMessageIndex]) -> list[list[ChatMessageIndex]]:
+def _split_conversation_segments(rows: list[_IndexMessage]) -> list[list[_IndexMessage]]:
     if not rows:
         return []
     segments: list[list[ChatMessageIndex]] = []
@@ -624,7 +649,7 @@ def _split_conversation_segments(rows: list[ChatMessageIndex]) -> list[list[Chat
     return segments
 
 
-def _build_core_groups(rows: list[ChatMessageIndex]) -> list[list[ChatMessageIndex]]:
+def _build_core_groups(rows: list[_IndexMessage]) -> list[list[_IndexMessage]]:
     groups: list[list[ChatMessageIndex]] = []
     for segment in _split_conversation_segments(rows):
         current: list[ChatMessageIndex] = []
@@ -647,7 +672,7 @@ def _build_core_groups(rows: list[ChatMessageIndex]) -> list[list[ChatMessageInd
     return groups
 
 
-def _build_span_groups(rows: list[ChatMessageIndex]) -> list[list[ChatMessageIndex]]:
+def _build_span_groups(rows: list[_IndexMessage]) -> list[list[_IndexMessage]]:
     spans: list[list[ChatMessageIndex]] = []
     for segment in _split_conversation_segments(rows):
         if len(segment) <= MAX_SPAN_MESSAGES:
@@ -675,9 +700,66 @@ def _build_span_groups(rows: list[ChatMessageIndex]) -> list[list[ChatMessageInd
     return spans
 
 
+def _build_index_layouts(
+    rows: list[_IndexMessage],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pure in-memory chunk/span layout, executed in a worker thread."""
+    chunk_layouts: list[dict[str, Any]] = []
+    for group in _build_core_groups(rows):
+        if not group:
+            continue
+        chunk_layouts.append({
+            "message_ids": [row.record_id for row in group],
+            "start_time": group[0].timestamp,
+            "end_time": group[-1].timestamp,
+            "chunk_text": "\n".join(_message_lines(group)),
+            "participant_uids": _json_dumps(_participants(group)),
+        })
+
+    reply_targets: defaultdict[int, list[_IndexMessage]] = defaultdict(list)
+    for row in rows:
+        if row.reply_to_record_id is not None:
+            reply_targets[row.reply_to_record_id].append(row)
+    msg_by_id = {row.record_id: row for row in rows}
+
+    span_layouts: list[dict[str, Any]] = []
+    for span_rows in _build_span_groups(rows):
+        if not span_rows:
+            continue
+        span_ids = {row.record_id for row in span_rows}
+        lines = _message_lines(span_rows)
+        anchor_rows: list[_IndexMessage] = []
+        for row in span_rows:
+            if row.reply_to_record_id and row.reply_to_record_id not in span_ids:
+                target = msg_by_id.get(row.reply_to_record_id)
+                if target is not None:
+                    anchor_rows.append(target)
+            for reply_row in reply_targets.get(row.record_id, [])[:3]:
+                if reply_row.record_id not in span_ids:
+                    anchor_rows.append(reply_row)
+        if anchor_rows:
+            seen: set[int] = set()
+            lines.append("reply anchors:")
+            for anchor in anchor_rows:
+                if anchor.record_id in seen:
+                    continue
+                seen.add(anchor.record_id)
+                lines.append(_format_message(anchor, prefix="anchor"))
+        span_layouts.append({
+            "message_ids": [row.record_id for row in span_rows],
+            "message_ids_json": _json_dumps([row.record_id for row in span_rows]),
+            "start_time": span_rows[0].timestamp,
+            "end_time": span_rows[-1].timestamp,
+            "span_text": "\n".join(lines),
+            "participant_uids": _json_dumps(_participants(span_rows)),
+        })
+    return chunk_layouts, span_layouts
+
+
 class DataManager:
     def __init__(self) -> None:
         self._lexicon_cache: dict[str, set[str]] = {}
+        self._group_states: dict[str, _GroupIndexState] = {}
 
     def _index_row_from_group_msg(self, msg: GroupMsg) -> ChatMessageIndex | None:
         try:
@@ -723,8 +805,20 @@ class DataManager:
 
         await self.refresh_reply_edge(record_id)
         if rebuild_tail and group_id is not None:
-            await self.update_group_lexicon(group_id, start_time=timestamp, replace=False)
-            await self.rebuild_group_indexes(group_id, start_time=max(0, timestamp - LIVE_REBUILD_SECONDS))
+            # Messages are already committed and the short write session above
+            # is closed: only coalesced live work runs here, never a held
+            # outer transaction.
+            await self.update_group_lexicon(
+                group_id,
+                start_time=timestamp,
+                replace=False,
+                coalesce=True,
+            )
+            await self.rebuild_group_indexes(
+                group_id,
+                start_time=max(0, timestamp - LIVE_REBUILD_SECONDS),
+                coalesce=True,
+            )
 
     async def refresh_reply_edge(self, record_id: int) -> None:
         async with async_session_factory() as session:
@@ -959,13 +1053,98 @@ class DataManager:
         self._lexicon_cache[group_id] = terms
         return terms
 
+    def _group_state(self, group_id: str) -> _GroupIndexState:
+        try:
+            loop: Any = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        state = self._group_states.get(group_id)
+        if state is not None and state.loop is loop:
+            return state
+        if state is not None and (state.lock.locked() or state.waiters):
+            return state
+        state = _GroupIndexState(loop)
+        self._group_states[group_id] = state
+        return state
+
+    def _merge_pending_lexicon(
+        self, state: _GroupIndexState, start_time: int, replace: bool,
+    ) -> None:
+        if state.pending_lexicon is None:
+            state.pending_lexicon = (start_time, replace)
+            return
+        pending_start, pending_replace = state.pending_lexicon
+        state.pending_lexicon = (
+            min(pending_start, start_time),
+            pending_replace or replace,
+        )
+
+    def _merge_pending_rebuild(self, state: _GroupIndexState, start_time: int) -> None:
+        if state.pending_rebuild is None:
+            state.pending_rebuild = start_time
+        else:
+            state.pending_rebuild = min(state.pending_rebuild, start_time)
+
+    async def _drain_pending_group_jobs(
+        self, group_id: str, state: _GroupIndexState,
+    ) -> None:
+        # Waiters are explicit callers: yield the group to them instead of
+        # endlessly absorbing coalesced live work while holding the lock.
+        while state.waiters == 0:
+            pending_lexicon = state.pending_lexicon
+            if pending_lexicon is not None:
+                state.pending_lexicon = None
+                start_time, replace = pending_lexicon
+                await self.update_group_lexicon(
+                    group_id,
+                    start_time=start_time,
+                    replace=replace,
+                    _lock_held=True,
+                )
+                continue
+            pending_rebuild = state.pending_rebuild
+            if pending_rebuild is None:
+                return
+            state.pending_rebuild = None
+            await self._rebuild_group_indexes_impl(group_id, pending_rebuild)
+
     async def update_group_lexicon(
         self,
         group_id: str,
         start_time: int = 0,
         replace: bool = True,
         batch_size: int = 2000,
+        *,
+        coalesce: bool = False,
+        _lock_held: bool = False,
     ) -> int:
+        # DataManager owns the per-group coordinator. The guard keeps the core
+        # callable by lightweight offline harnesses with a minimal instance.
+        if not _lock_held and hasattr(self, "_group_states"):
+            state = self._group_state(group_id)
+            if coalesce:
+                if state.lock.locked() or state.waiters:
+                    self._merge_pending_lexicon(state, start_time, replace)
+                    return 0
+                await state.lock.acquire()
+            else:
+                state.waiters += 1
+                try:
+                    await state.lock.acquire()
+                finally:
+                    state.waiters -= 1
+            try:
+                result = await self.update_group_lexicon(
+                    group_id,
+                    start_time=start_time,
+                    replace=replace,
+                    batch_size=batch_size,
+                    _lock_held=True,
+                )
+                await self._drain_pending_group_jobs(group_id, state)
+                return result
+            finally:
+                state.lock.release()
         batch_size = max(100, int(batch_size))
         term_freq: Counter[str] = Counter()
         doc_freq: Counter[str] = Counter()
@@ -1035,10 +1214,106 @@ class DataManager:
         logger.info(f"chat lexicon updated group={group_id} docs={total_docs} terms={len(keep)} enabled={len(enabled_terms)}")
         return len(enabled_terms)
 
-    async def rebuild_group_indexes(self, group_id: str, start_time: int = 0) -> None:
+    async def rebuild_group_indexes(
+        self,
+        group_id: str,
+        start_time: int = 0,
+        progress_callback: ProgressCallback | None = None,
+        *,
+        coalesce: bool = False,
+    ) -> None:
+        # Admin/full/progress-reporting calls must wait for their own result;
+        # only live message indexing opts into coalescing.
+        if progress_callback is not None:
+            coalesce = False
+        state = self._group_state(group_id)
+        if coalesce:
+            if state.lock.locked() or state.waiters:
+                self._merge_pending_rebuild(state, start_time)
+                return
+            await state.lock.acquire()
+        else:
+            state.waiters += 1
+            try:
+                await state.lock.acquire()
+            finally:
+                state.waiters -= 1
+        try:
+            await self._rebuild_group_indexes_impl(group_id, start_time, progress_callback)
+            await self._drain_pending_group_jobs(group_id, state)
+        finally:
+            state.lock.release()
+
+    async def _rebuild_group_indexes_impl(
+        self,
+        group_id: str,
+        start_time: int = 0,
+        progress_callback: ProgressCallback | None = None,
+    ) -> None:
         if start_time <= 0:
-            await self.update_group_lexicon(group_id, replace=True)
+            await self.update_group_lexicon(group_id, replace=True, _lock_held=True)
         lexicon_terms = await self._enabled_lexicon_terms(group_id)
+        rebuild_from = 0 if start_time <= 0 else max(0, start_time - CHUNK_GAP_SECONDS)
+
+        # Short read: snapshot the window into detached rows, then close the
+        # session before any grouping or text-analysis work.
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(ChatMessageIndex)
+                .where(ChatMessageIndex.group_id == group_id, ChatMessageIndex.timestamp >= rebuild_from)
+                .order_by(ChatMessageIndex.timestamp.asc(), ChatMessageIndex.record_id.asc())
+            )
+            rows = [
+                _IndexMessage(
+                    record_id=row.record_id,
+                    user_id=row.user_id,
+                    timestamp=row.timestamp,
+                    plain_text=row.plain_text,
+                    reply_to_record_id=row.reply_to_record_id,
+                    has_image=row.has_image,
+                )
+                for row in result.scalars().all()
+            ]
+
+        # No DB session is open here: grouping, span splitting and every
+        # jieba/pypinyin/BM25 call run in worker threads only.
+        chunk_layouts, span_layouts = await asyncio.to_thread(_build_index_layouts, rows)
+
+        chunk_payloads: list[dict[str, Any]] = []
+        total_chunks = len(chunk_layouts)
+        if progress_callback:
+            progress_callback("chunks", 0, total_chunks)
+        for index, layout in enumerate(chunk_layouts, start=1):
+            text = layout["chunk_text"]
+            keywords_json, summary = await _chunk_features_async(text)
+            chunk_payloads.append({
+                **layout,
+                "keywords": keywords_json,
+                "summary": summary,
+            })
+            if progress_callback:
+                progress_callback("chunks", index, total_chunks)
+
+        span_payloads: list[dict[str, Any]] = []
+        total_spans = len(span_layouts)
+        if progress_callback:
+            progress_callback("spans", 0, total_spans)
+        for index, layout in enumerate(span_layouts, start=1):
+            text = layout["span_text"]
+            token_text, token_count, keywords_json = await _span_features_async(
+                text, lexicon_terms
+            )
+            span_payloads.append({
+                **layout,
+                "token_text": token_text,
+                "token_count": token_count,
+                "keywords": keywords_json,
+            })
+            if progress_callback:
+                progress_callback("spans", index, total_spans)
+
+        # All computed payloads are ready; the write transaction below only
+        # performs DELETE/INSERT/UPDATE and commits immediately.
         async with async_session_factory() as session:
             async with session.begin():
                 if start_time <= 0:
@@ -1052,9 +1327,7 @@ class DataManager:
                         .where(ChatMessageIndex.group_id == group_id)
                         .values(primary_chunk_id=None)
                     )
-                    rebuild_from = 0
                 else:
-                    rebuild_from = max(0, start_time - CHUNK_GAP_SECONDS)
                     old_chunk_ids = select(ChatChunkIndex.id).where(
                         ChatChunkIndex.group_id == group_id,
                         ChatChunkIndex.end_time >= rebuild_from,
@@ -1078,105 +1351,64 @@ class DataManager:
                         .values(primary_chunk_id=None)
                     )
 
-                result = await session.execute(
-                    select(ChatMessageIndex)
-                    .where(ChatMessageIndex.group_id == group_id, ChatMessageIndex.timestamp >= rebuild_from)
-                    .order_by(ChatMessageIndex.timestamp.asc(), ChatMessageIndex.record_id.asc())
-                )
-                rows = list(result.scalars().all())
-                msg_by_id = {row.record_id: row for row in rows}
-
-                pending_chunks: list[tuple[ChatChunkIndex, list[ChatMessageIndex]]] = []
-
-                async def flush_pending_chunks() -> None:
-                    if not pending_chunks:
-                        return
-                    await session.flush()
-                    for pending_chunk, pending_rows in pending_chunks:
-                        for order, pending_row in enumerate(pending_rows):
-                            pending_row.primary_chunk_id = pending_chunk.id
-                            session.add(ChatChunkMessage(
-                                chunk_id=pending_chunk.id,
-                                message_id=pending_row.record_id,
-                                role="core",
-                                message_order=order,
-                            ))
-                    pending_chunks.clear()
-                    await asyncio.sleep(0.01)
-
-                for group in _build_core_groups(rows):
-                    if not group:
-                        continue
-                    text = "\n".join(_message_lines(group))
-                    keywords_json, summary = await _chunk_features_async(text)
+                chunk_records: list[tuple[ChatChunkIndex, dict[str, Any]]] = []
+                for payload in chunk_payloads:
                     chunk = ChatChunkIndex(
                         group_id=group_id,
-                        start_time=group[0].timestamp,
-                        end_time=group[-1].timestamp,
-                        chunk_text=text,
-                        keywords=keywords_json,
-                        summary=summary,
-                        participant_uids=_json_dumps(_participants(group)),
+                        start_time=payload["start_time"],
+                        end_time=payload["end_time"],
+                        chunk_text=payload["chunk_text"],
+                        keywords=payload["keywords"],
+                        summary=payload["summary"],
+                        participant_uids=payload["participant_uids"],
                     )
                     session.add(chunk)
-                    pending_chunks.append((chunk, group))
-                    if len(pending_chunks) >= REBUILD_CHUNK_FLUSH_SIZE:
-                        await flush_pending_chunks()
-                await flush_pending_chunks()
-
-                reply_targets: defaultdict[int, list[ChatMessageIndex]] = defaultdict(list)
-                for row in rows:
-                    if row.reply_to_record_id is not None:
-                        reply_targets[row.reply_to_record_id].append(row)
-
-                pending_span_count = 0
-                for span_rows in _build_span_groups(rows):
-                    if not span_rows:
-                        continue
-                    span_ids = {row.record_id for row in span_rows}
-                    lines = _message_lines(span_rows)
-                    anchor_rows: list[ChatMessageIndex] = []
-                    for row in span_rows:
-                        if row.reply_to_record_id and row.reply_to_record_id not in span_ids:
-                            target = msg_by_id.get(row.reply_to_record_id)
-                            if target is not None:
-                                anchor_rows.append(target)
-                        for reply_row in reply_targets.get(row.record_id, [])[:3]:
-                            if reply_row.record_id not in span_ids:
-                                anchor_rows.append(reply_row)
-                    if anchor_rows:
-                        seen: set[int] = set()
-                        lines.append("reply anchors:")
-                        for anchor in anchor_rows:
-                            if anchor.record_id in seen:
-                                continue
-                            seen.add(anchor.record_id)
-                            lines.append(_format_message(anchor, prefix="anchor"))
-                    text = "\n".join(lines)
-                    token_text, token_count, keywords_json = await _span_features_async(
-                        text, lexicon_terms
-                    )
-                    chunk_ids = sorted({row.primary_chunk_id for row in span_rows if row.primary_chunk_id is not None})
-                    span = ChatRetrievalSpan(
-                        group_id=group_id,
-                        start_time=span_rows[0].timestamp,
-                        end_time=span_rows[-1].timestamp,
-                        span_text=text,
-                        keywords=keywords_json,
-                        token_text=token_text,
-                        token_count=token_count,
-                        participant_uids=_json_dumps(_participants(span_rows)),
-                        message_ids=_json_dumps([row.record_id for row in span_rows]),
-                        chunk_ids=_json_dumps(chunk_ids),
-                    )
-                    session.add(span)
-                    pending_span_count += 1
-                    if pending_span_count >= REBUILD_SPAN_FLUSH_SIZE:
-                        await session.flush()
-                        pending_span_count = 0
-                        await asyncio.sleep(0.01)
-                if pending_span_count:
+                    chunk_records.append((chunk, payload))
+                if chunk_records:
                     await session.flush()
+
+                record_to_chunk: dict[int, int] = {}
+                chunk_messages: list[ChatChunkMessage] = []
+                for chunk, payload in chunk_records:
+                    for order, message_id in enumerate(payload["message_ids"]):
+                        chunk_messages.append(ChatChunkMessage(
+                            chunk_id=chunk.id,
+                            message_id=message_id,
+                            role="core",
+                            message_order=order,
+                        ))
+                        record_to_chunk[message_id] = chunk.id
+                for chunk, payload in chunk_records:
+                    await session.execute(
+                        update(ChatMessageIndex)
+                        .where(ChatMessageIndex.record_id.in_(payload["message_ids"]))
+                        .values(primary_chunk_id=chunk.id)
+                        .execution_options(synchronize_session=False)
+                    )
+                if chunk_messages:
+                    session.add_all(chunk_messages)
+
+                spans: list[ChatRetrievalSpan] = []
+                for payload in span_payloads:
+                    chunk_ids = sorted({
+                        record_to_chunk[message_id]
+                        for message_id in payload["message_ids"]
+                        if message_id in record_to_chunk
+                    })
+                    spans.append(ChatRetrievalSpan(
+                        group_id=group_id,
+                        start_time=payload["start_time"],
+                        end_time=payload["end_time"],
+                        span_text=payload["span_text"],
+                        keywords=payload["keywords"],
+                        token_text=payload["token_text"],
+                        token_count=payload["token_count"],
+                        participant_uids=payload["participant_uids"],
+                        message_ids=payload["message_ids_json"],
+                        chunk_ids=_json_dumps(chunk_ids),
+                    ))
+                if spans:
+                    session.add_all(spans)
 
     def _message_to_dict(self, row: ChatMessageIndex, role: str | None = None) -> dict[str, Any]:
         payload = {
