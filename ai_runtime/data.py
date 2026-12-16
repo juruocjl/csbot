@@ -86,10 +86,14 @@ class DataBroker:
                 # Restrict object resolution too: public sources are explicitly
                 # schema-qualified by the compiler; only builtins resolve here.
                 await session.execute(text("SET LOCAL search_path = pg_catalog"))
-                result = await session.stream(text(statement).execution_options(yield_per=32))
+                # Execute as a normal buffered query: a server-side cursor
+                # (session.stream(...yield_per=...)) disables parallel query and
+                # biases ORDER BY ... LIMIT planning. compile_query() already
+                # wraps every statement in an outer LIMIT 501.
+                result = await session.execute(text(statement))
                 rows, size, truncated = [], 0, False
                 try:
-                    async for row in result.mappings():
+                    for row in result.mappings():
                         item = {str(k):json_value(v) for k,v in row.items()}
                         size += len(json.dumps(item,ensure_ascii=False,allow_nan=False).encode())
                         if len(rows) >= 500 or size > MAX_BYTES:
@@ -97,7 +101,7 @@ class DataBroker:
                             break
                         rows.append(item)
                 finally:
-                    await result.close()
+                    result.close()
                 return {"rows":rows,"truncated":truncated,"row_limit":500,"byte_limit":MAX_BYTES}
 
     def _game(self, statement):
