@@ -9,6 +9,7 @@ import json
 import math
 import msgpack
 import re
+import threading
 from typing import Any, Callable, Iterable
 
 from ai_runtime.mentions import at_display_name, render_at
@@ -117,6 +118,9 @@ KEYWORD_STOP_WORDS = {
 PINYIN_TOKEN_PREFIX = "__py:"
 IMAGE_ID_LENGTH = 16
 ProgressCallback = Callable[[str, int, int | None], None]
+# jieba/pypinyin mutate process-global caches; serialise them so background
+# message indexing and AI search can use a worker thread safely.
+_TEXT_ANALYSIS_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -195,41 +199,42 @@ def _bm25_tokens(text: str, lexicon_terms: Iterable[str] | None = None) -> list[
     normalized = normalize_text(text)
     if not normalized:
         return []
-    tokens: list[str] = []
-    try:
-        import jieba
+    with _TEXT_ANALYSIS_LOCK:
+        tokens: list[str] = []
+        try:
+            import jieba
 
-        rough_tokens = jieba.lcut(normalized)
-    except Exception:
-        rough_tokens = TOKEN_RE.findall(normalized)
-    for token in rough_tokens:
-        token = token.strip().lower()
-        if not token:
-            continue
-        for part in TOKEN_RE.findall(token):
-            if not _is_noise_keyword(part):
-                tokens.append(part)
-    seen_tokens = set(tokens)
-    for run in CJK_RUN_RE.findall(normalized):
-        for idx in range(len(run) - 1):
-            gram = run[idx : idx + 2]
-            if gram not in seen_tokens and not _is_noise_keyword(gram):
-                tokens.append(gram)
-                seen_tokens.add(gram)
-    if lexicon_terms:
-        for term in lexicon_terms:
-            term = normalize_text(str(term)).replace(" ", "")
-            if not term or term in seen_tokens or _is_noise_keyword(term):
+            rough_tokens = jieba.lcut(normalized)
+        except Exception:
+            rough_tokens = TOKEN_RE.findall(normalized)
+        for token in rough_tokens:
+            token = token.strip().lower()
+            if not token:
                 continue
-            if term in normalized.replace(" ", ""):
-                tokens.append(term)
-                seen_tokens.add(term)
-    for token in list(tokens):
-        pinyin_token = _pinyin_token(token)
-        if pinyin_token and pinyin_token not in seen_tokens:
-            tokens.append(pinyin_token)
-            seen_tokens.add(pinyin_token)
-    return tokens
+            for part in TOKEN_RE.findall(token):
+                if not _is_noise_keyword(part):
+                    tokens.append(part)
+        seen_tokens = set(tokens)
+        for run in CJK_RUN_RE.findall(normalized):
+            for idx in range(len(run) - 1):
+                gram = run[idx : idx + 2]
+                if gram not in seen_tokens and not _is_noise_keyword(gram):
+                    tokens.append(gram)
+                    seen_tokens.add(gram)
+        if lexicon_terms:
+            for term in lexicon_terms:
+                term = normalize_text(str(term)).replace(" ", "")
+                if not term or term in seen_tokens or _is_noise_keyword(term):
+                    continue
+                if term in normalized.replace(" ", ""):
+                    tokens.append(term)
+                    seen_tokens.add(term)
+        for token in list(tokens):
+            pinyin_token = _pinyin_token(token)
+            if pinyin_token and pinyin_token not in seen_tokens:
+                tokens.append(pinyin_token)
+                seen_tokens.add(pinyin_token)
+        return tokens
 
 
 def _bm25_rank(query_terms: list[str], documents: list[list[str]]) -> list[float]:
@@ -315,17 +320,18 @@ def _lexicon_candidates_from_text(text: str) -> set[str]:
         term = term.lower()
         if _is_good_lexicon_term(term):
             candidates.add(term)
-    try:
-        import jieba
+    with _TEXT_ANALYSIS_LOCK:
+        try:
+            import jieba
 
-        rough_tokens = jieba.lcut(normalized)
-    except Exception:
-        rough_tokens = TOKEN_RE.findall(normalized)
-    for token in rough_tokens:
-        for term in TOKEN_RE.findall(token.lower()):
-            if _is_good_lexicon_term(term):
-                candidates.add(term)
-    return candidates
+            rough_tokens = jieba.lcut(normalized)
+        except Exception:
+            rough_tokens = TOKEN_RE.findall(normalized)
+        for token in rough_tokens:
+            for term in TOKEN_RE.findall(token.lower()):
+                if _is_good_lexicon_term(term):
+                    candidates.add(term)
+        return candidates
 
 
 def _score_lexicon_term(term: str, freq: int, doc_freq: int, total_docs: int) -> float:
@@ -336,23 +342,24 @@ def _score_lexicon_term(term: str, freq: int, doc_freq: int, total_docs: int) ->
 
 def extract_keywords(text: str, limit: int = 12) -> list[str]:
     text = _keyword_source_text(text)
-    try:
-        import jieba.analyse
+    with _TEXT_ANALYSIS_LOCK:
+        try:
+            import jieba.analyse
 
-        words = [word.strip() for word in jieba.analyse.extract_tags(text, topK=limit * 2)]
-    except Exception:
-        words = TOKEN_RE.findall(normalize_text(text))
-    filtered: list[str] = []
-    seen: set[str] = set()
-    for word in words:
-        key = word.lower()
-        if _is_noise_keyword(word) or key in seen:
-            continue
-        seen.add(key)
-        filtered.append(word)
-        if len(filtered) >= limit:
-            break
-    return filtered
+            words = [word.strip() for word in jieba.analyse.extract_tags(text, topK=limit * 2)]
+        except Exception:
+            words = TOKEN_RE.findall(normalize_text(text))
+        filtered: list[str] = []
+        seen: set[str] = set()
+        for word in words:
+            key = word.lower()
+            if _is_noise_keyword(word) or key in seen:
+                continue
+            seen.add(key)
+            filtered.append(word)
+            if len(filtered) >= limit:
+                break
+        return filtered
 
 
 def parse_message_segments(segments: Iterable[Any]) -> ParsedMessage:
@@ -494,6 +501,112 @@ def _participants(rows: Iterable[ChatMessageIndex]) -> list[str]:
 
 def _chunk_summary(text: str) -> str:
     return _short_text(text.replace("\n", " "), 360)
+
+
+def _chunk_features(text: str) -> tuple[str, str]:
+    return _json_dumps(extract_keywords(text)), _chunk_summary(text)
+
+
+async def _chunk_features_async(text: str) -> tuple[str, str]:
+    return await asyncio.to_thread(_chunk_features, text)
+
+
+def _span_features(text: str, lexicon_terms: tuple[str, ...]) -> tuple[str, int, str]:
+    tokens = _bm25_tokens(text, lexicon_terms)
+    return _json_dumps(tokens), len(tokens), _json_dumps(extract_keywords(text))
+
+
+async def _span_features_async(
+    text: str, lexicon_terms: Iterable[str],
+) -> tuple[str, int, str]:
+    return await asyncio.to_thread(_span_features, text, tuple(lexicon_terms))
+
+
+def _accumulate_lexicon_stats(
+    rows: list[tuple[int, int, str | None]],
+    term_freq: Counter[str],
+    doc_freq: Counter[str],
+    last_seen: dict[str, int],
+) -> int:
+    total_docs = 0
+    for _record_id, timestamp, plain_text in rows:
+        if not plain_text:
+            continue
+        candidates = _lexicon_candidates_from_text(plain_text)
+        if not candidates:
+            continue
+        compact = normalize_text(plain_text).replace(" ", "")
+        total_docs += 1
+        for term in candidates:
+            count = compact.count(term)
+            term_freq[term] += max(1, count)
+            doc_freq[term] += 1
+            last_seen[term] = max(last_seen.get(term, 0), int(timestamp))
+    return total_docs
+
+
+async def _lexicon_stats_async(
+    rows: list[tuple[int, int, str | None]],
+    term_freq: Counter[str],
+    doc_freq: Counter[str],
+    last_seen: dict[str, int],
+) -> int:
+    return await asyncio.to_thread(
+        _accumulate_lexicon_stats, rows, term_freq, doc_freq, last_seen
+    )
+
+
+def _select_lexicon_terms(
+    term_freq: Counter[str],
+    doc_freq: Counter[str],
+    total_docs_for_score: int,
+) -> tuple[list[tuple[str, int, int, float]], set[str]]:
+    max_enabled_doc_freq = total_docs_for_score
+    if total_docs_for_score >= 1000:
+        max_enabled_doc_freq = max(
+            LEXICON_MIN_DOC_FREQ,
+            int(total_docs_for_score * LEXICON_MAX_DOC_FREQ_RATIO),
+        )
+    scored = [
+        (term, term_freq[term], doc_freq[term], _score_lexicon_term(term, term_freq[term], doc_freq[term], total_docs_for_score))
+        for term in term_freq
+        if _is_good_lexicon_term(term)
+    ]
+    scored.sort(key=lambda item: (item[3], item[1], len(item[0])), reverse=True)
+    keep = scored[: LEXICON_MAX_TERMS * 2]
+    enabled_terms = {
+        term
+        for term, freq, docs, _score in scored[:LEXICON_MAX_TERMS]
+        if freq >= LEXICON_MIN_FREQ
+        and docs >= LEXICON_MIN_DOC_FREQ
+        and docs <= max_enabled_doc_freq
+    }
+    return keep, enabled_terms
+
+
+async def _select_lexicon_terms_async(
+    term_freq: Counter[str],
+    doc_freq: Counter[str],
+    total_docs_for_score: int,
+) -> tuple[list[tuple[str, int, int, float]], set[str]]:
+    return await asyncio.to_thread(
+        _select_lexicon_terms, term_freq, doc_freq, total_docs_for_score
+    )
+
+
+def _add_jieba_words(terms: Iterable[str]) -> None:
+    try:
+        import jieba
+
+        with _TEXT_ANALYSIS_LOCK:
+            for term in terms:
+                jieba.add_word(term)
+    except Exception:
+        pass
+
+
+async def _add_jieba_words_async(terms: Iterable[str]) -> None:
+    await asyncio.to_thread(_add_jieba_words, tuple(terms))
 
 
 def _split_conversation_segments(rows: list[ChatMessageIndex]) -> list[list[ChatMessageIndex]]:
@@ -842,13 +955,7 @@ class DataManager:
                 .limit(LEXICON_MAX_TERMS)
             )
             terms = {str(term) for term in result.scalars().all()}
-        try:
-            import jieba
-
-            for term in terms:
-                jieba.add_word(term)
-        except Exception:
-            pass
+        await _add_jieba_words_async(terms)
         self._lexicon_cache[group_id] = terms
         return terms
 
@@ -881,20 +988,8 @@ class DataManager:
                 rows = list(result.all())
             if not rows:
                 break
-            for record_id, timestamp, plain_text in rows:
-                last_id = int(record_id)
-                if not plain_text:
-                    continue
-                candidates = _lexicon_candidates_from_text(plain_text)
-                if not candidates:
-                    continue
-                compact = normalize_text(plain_text).replace(" ", "")
-                total_docs += 1
-                for term in candidates:
-                    count = compact.count(term)
-                    term_freq[term] += max(1, count)
-                    doc_freq[term] += 1
-                    last_seen[term] = max(last_seen.get(term, 0), int(timestamp))
+            last_id = int(rows[-1][0])
+            total_docs += await _lexicon_stats_async(rows, term_freq, doc_freq, last_seen)
 
         if not term_freq:
             return 0
@@ -917,24 +1012,9 @@ class DataManager:
                         last_seen[row.term] = max(last_seen.get(row.term, 0), row.last_seen)
 
         total_docs_for_score = max(total_docs, max(doc_freq.values(), default=0))
-        max_enabled_doc_freq = total_docs_for_score
-        if total_docs_for_score >= 1000:
-            max_enabled_doc_freq = max(LEXICON_MIN_DOC_FREQ, int(total_docs_for_score * LEXICON_MAX_DOC_FREQ_RATIO))
-
-        scored = [
-            (term, term_freq[term], doc_freq[term], _score_lexicon_term(term, term_freq[term], doc_freq[term], total_docs_for_score))
-            for term in term_freq
-            if _is_good_lexicon_term(term)
-        ]
-        scored.sort(key=lambda item: (item[3], item[1], len(item[0])), reverse=True)
-        keep = scored[: LEXICON_MAX_TERMS * 2]
-        enabled_terms = {
-            term
-            for term, freq, docs, _score in scored[:LEXICON_MAX_TERMS]
-            if freq >= LEXICON_MIN_FREQ
-            and docs >= LEXICON_MIN_DOC_FREQ
-            and docs <= max_enabled_doc_freq
-        }
+        keep, enabled_terms = await _select_lexicon_terms_async(
+            term_freq, doc_freq, total_docs_for_score
+        )
 
         async with async_session_factory() as session:
             async with session.begin():
@@ -1028,13 +1108,14 @@ class DataManager:
                     if not group:
                         continue
                     text = "\n".join(_message_lines(group))
+                    keywords_json, summary = await _chunk_features_async(text)
                     chunk = ChatChunkIndex(
                         group_id=group_id,
                         start_time=group[0].timestamp,
                         end_time=group[-1].timestamp,
                         chunk_text=text,
-                        keywords=_json_dumps(extract_keywords(text)),
-                        summary=_chunk_summary(text),
+                        keywords=keywords_json,
+                        summary=summary,
                         participant_uids=_json_dumps(_participants(group)),
                     )
                     session.add(chunk)
@@ -1072,16 +1153,18 @@ class DataManager:
                             seen.add(anchor.record_id)
                             lines.append(_format_message(anchor, prefix="anchor"))
                     text = "\n".join(lines)
-                    span_tokens = _bm25_tokens(text, lexicon_terms)
+                    token_text, token_count, keywords_json = await _span_features_async(
+                        text, lexicon_terms
+                    )
                     chunk_ids = sorted({row.primary_chunk_id for row in span_rows if row.primary_chunk_id is not None})
                     span = ChatRetrievalSpan(
                         group_id=group_id,
                         start_time=span_rows[0].timestamp,
                         end_time=span_rows[-1].timestamp,
                         span_text=text,
-                        keywords=_json_dumps(extract_keywords(text)),
-                        token_text=_json_dumps(span_tokens),
-                        token_count=len(span_tokens),
+                        keywords=keywords_json,
+                        token_text=token_text,
+                        token_count=token_count,
                         participant_uids=_json_dumps(_participants(span_rows)),
                         message_ids=_json_dumps([row.record_id for row in span_rows]),
                         chunk_ids=_json_dumps(chunk_ids),
@@ -1127,7 +1210,7 @@ class DataManager:
         start_ts = _parse_time_bound(time_start, is_end=False)
         end_ts = _parse_time_bound(time_end, is_end=True)
         lexicon_terms = await self._enabled_lexicon_terms(group_id)
-        query_terms = _bm25_tokens(query, lexicon_terms)
+        query_terms = await asyncio.to_thread(_bm25_tokens, query, tuple(lexicon_terms))
         async with async_session_factory() as session:
             stmt = select(ChatRetrievalSpan).where(ChatRetrievalSpan.group_id == group_id)
             if start_ts is not None:
@@ -1154,7 +1237,9 @@ class DataManager:
                         async for row in result:
                             tokens = [str(token) for token in _json_loads_list(row.token_text)]
                             if not tokens:
-                                tokens = _bm25_tokens(row.span_text, lexicon_terms)
+                                tokens = await asyncio.to_thread(
+                                    _bm25_tokens, row.span_text, tuple(lexicon_terms)
+                                )
                             ranker.add(row.id, row.end_time, tokens)
                     finally:
                         await result.close()

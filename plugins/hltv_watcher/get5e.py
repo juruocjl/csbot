@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from typing import Any, Mapping
 
@@ -80,9 +81,10 @@ async def _request_json_unthrottled(
                 raise FiveEApiError(
                     f"5E API 返回 HTTP {response.status}: {url}", response.status
                 )
+            raw = await response.read()
             try:
-                payload = await response.json(content_type=None)
-            except (aiohttp.ContentTypeError, ValueError) as exc:
+                payload = await asyncio.to_thread(json.loads, raw)
+            except (UnicodeDecodeError, ValueError) as exc:
                 raise FiveEApiError(f"5E API 返回了非 JSON 内容: {url}") from exc
     except asyncio.TimeoutError as exc:
         raise FiveEApiError(f"5E API 请求超时: {url}") from exc
@@ -132,7 +134,7 @@ async def fetch_events(now: datetime | None = None, *, team_id: str = "") -> lis
                 EVENT_LIST_URL,
                 data=_discovery_payload(page_token, window, team_id),
             )
-            for event in parse_event_list(payload):
+            for event in await asyncio.to_thread(parse_event_list, payload):
                 events[event.event_id] = event
 
             data = payload.get("data")
@@ -151,20 +153,25 @@ async def fetch_events(now: datetime | None = None, *, team_id: str = "") -> lis
     return list(events.values())
 
 
-async def get_event_schedule(event_id: int) -> tuple[EventInfo | None, list[dict]]:
+def _parse_event_schedule(event_id: int, raw_matches: list) -> tuple[EventInfo | None, list[dict]]:
+    """Filter and decode one event-session payload off the event loop."""
     from .schedule_logic import parse_schedule_matches
-    payload = await _request_json("GET", EVENT_SESSION_URL,
-        params={"tt_id": f"csgo_tt_{event_id}", "game_type": 1})
-    data = payload.get("data")
-    if not isinstance(data, Mapping) or not isinstance(data.get("matches"), list):
-        raise FiveEApiError("5E 比赛列表结构异常，保留缓存")
-    matching = [m for m in data["matches"] if isinstance(m, Mapping)
+    matching = [m for m in raw_matches if isinstance(m, Mapping)
                 and isinstance(m.get("tt_info"), Mapping) and m["tt_info"].get("id") == f"csgo_tt_{event_id}"]
     teams = [team for m in matching if isinstance(m.get("mc_info"), Mapping)
              for team in (m["mc_info"].get("t1_info"),
                                                 (m.get("mc_info") or {}).get("t2_info")) if isinstance(team, Mapping)]
     event = event_from_api({"basic_info": matching[0]["tt_info"], "teams": teams}) if matching else None
-    return event, parse_schedule_matches(event_id, data["matches"])
+    return event, parse_schedule_matches(event_id, raw_matches)
+
+
+async def get_event_schedule(event_id: int) -> tuple[EventInfo | None, list[dict]]:
+    payload = await _request_json("GET", EVENT_SESSION_URL,
+        params={"tt_id": f"csgo_tt_{event_id}", "game_type": 1})
+    data = payload.get("data")
+    if not isinstance(data, Mapping) or not isinstance(data.get("matches"), list):
+        raise FiveEApiError("5E 比赛列表结构异常，保留缓存")
+    return await asyncio.to_thread(_parse_event_schedule, event_id, data["matches"])
 
 
 async def get_matches(
@@ -183,5 +190,5 @@ async def get_matches(
     )
     data = payload.get("data")
     raw_matches = data.get("matches") if isinstance(data, Mapping) else None
-    title, results = parse_finished_matches(event_id, raw_matches)
+    title, results = await asyncio.to_thread(parse_finished_matches, event_id, raw_matches)
     return title or fallback_title, results

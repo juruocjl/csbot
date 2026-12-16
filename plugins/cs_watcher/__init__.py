@@ -147,7 +147,7 @@ async def cs_watcher_job():
     logger.info("执行游戏状态检查任务...")
     steamids = await db_val.get_all_steamid()
     try:
-        payload = await _fetch_steam_status_payload()
+        payload = await _fetch_steam_status_payload(log_error=False)
     except HTTPException as exc:
         _STEAM_STATUS_CONSECUTIVE_FAILURES += 1
         if _STEAM_STATUS_CONSECUTIVE_FAILURES < _STEAM_STATUS_ALERT_THRESHOLD:

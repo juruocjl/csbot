@@ -12,7 +12,9 @@ from sqlalchemy import delete, or_, select
 from ..models import (ScheduleDelivery, ScheduleEvent, ScheduleFollow, ScheduleMatch,
                       ScheduleNotifyTarget, ScheduleTeam, ScheduleTeamAlias, ScheduleTeamSource)
 from ..utils import async_session_factory
-from .logic import EventInfo, compact, event_is_active
+from .catalog_logic import (default_team_ids, parse_event_payloads,
+                            search_team_catalog, select_watched_events)
+from .logic import EventInfo, compact
 from .schedule_logic import ALIASES, result_key
 
 
@@ -21,10 +23,90 @@ def encode(value):
 
 
 class ScheduleStore:
+    # The event/team catalogue changes only through this store (except manual
+    # alias edits, which invalidate explicitly).  Caching avoids replaying the
+    # same full-table scan and JSON decode on every minute's scheduler ticks.
+    CATALOG_CACHE_SECONDS = 300
+
     def __init__(self, sessions=async_session_factory):
         self.sessions = sessions
         # Serialise discovery and user mutations within the single bot process.
         self.lock = asyncio.Lock()
+        self._catalog_lock = asyncio.Lock()
+        self._team_catalog_cache = None
+        self._event_catalog_cache = None
+        self._team_catalog_built_at = 0.0
+        self._event_catalog_built_at = 0.0
+        self._catalog_generation = 0
+
+    def invalidate_team_catalog(self) -> None:
+        self._catalog_generation += 1
+        self._team_catalog_cache = None
+        self._team_catalog_built_at = 0.0
+
+    def invalidate_event_catalog(self) -> None:
+        self._catalog_generation += 1
+        self._event_catalog_cache = None
+        self._event_catalog_built_at = 0.0
+
+    def _invalidate_catalogs(self) -> None:
+        self.invalidate_team_catalog()
+        self.invalidate_event_catalog()
+
+    async def _team_catalog(self):
+        cached = self._team_catalog_cache
+        if cached is not None and time.monotonic() - self._team_catalog_built_at < self.CATALOG_CACHE_SECONDS:
+            return cached
+        async with self._catalog_lock:
+            cached = self._team_catalog_cache
+            if cached is not None and time.monotonic() - self._team_catalog_built_at < self.CATALOG_CACHE_SECONDS:
+                return cached
+            generation = self._catalog_generation
+            async with self.sessions() as session:
+                teams = tuple(
+                    (row[0], row[1], row[2]) for row in (await session.execute(
+                        select(ScheduleTeam.id, ScheduleTeam.name, ScheduleTeam.logo)
+                        .order_by(ScheduleTeam.name)
+                    )).all()
+                )
+                sources = tuple(
+                    (row[0], row[1]) for row in (await session.execute(
+                        select(ScheduleTeamSource.team_id, ScheduleTeamSource.external_id)
+                    )).all()
+                )
+                aliases = tuple(
+                    (row[0], row[1]) for row in (await session.execute(
+                        select(ScheduleTeamAlias.team_id, ScheduleTeamAlias.alias)
+                    )).all()
+                )
+            cached = (teams, sources, aliases)
+            if generation == self._catalog_generation:
+                self._team_catalog_cache = cached
+                self._team_catalog_built_at = time.monotonic()
+            return cached
+
+    async def _event_catalog(self):
+        cached = self._event_catalog_cache
+        if cached is not None and time.monotonic() - self._event_catalog_built_at < self.CATALOG_CACHE_SECONDS:
+            return cached
+        async with self._catalog_lock:
+            cached = self._event_catalog_cache
+            if cached is not None and time.monotonic() - self._event_catalog_built_at < self.CATALOG_CACHE_SECONDS:
+                return cached
+            generation = self._catalog_generation
+            async with self.sessions() as session:
+                payloads = tuple(row[0] for row in (await session.execute(
+                    select(ScheduleEvent.payload)
+                )).all())
+            events = await asyncio.to_thread(parse_event_payloads, payloads)
+            if generation == self._catalog_generation:
+                self._event_catalog_cache = events
+                self._event_catalog_built_at = time.monotonic()
+            return events
+
+    async def _followed_team_ids(self) -> set[str]:
+        async with self.sessions() as session:
+            return set((await session.scalars(select(ScheduleFollow.team_id).distinct())).all())
 
     async def _team(self, session, ref):
         external_id = ref.get("external_id")
@@ -58,56 +140,38 @@ class ScheduleStore:
                 for ref in event.team_refs:
                     await self._team(session, ref)
                 await session.merge(ScheduleEvent(id=event.event_id, payload=encode(event.to_dict()), updated_at=int(time.time())))
+        self._invalidate_catalogs()
 
     async def search(self, term: str):
-        term = term.strip()
-        normalized = compact(term)
-        async with self.sessions() as session:
-            teams = (await session.scalars(select(ScheduleTeam).order_by(ScheduleTeam.name))).all()
-            sources = (await session.scalars(select(ScheduleTeamSource))).all()
-            aliases = (await session.scalars(select(ScheduleTeamAlias))).all()
-        exact_ids = {a.team_id for a in aliases if a.alias == normalized}
-        exact_ids |= {s.team_id for s in sources if s.external_id == term}
-        exact_ids |= {t.id for t in teams if t.id == term}
-        if not term:
-            return []
-        matched = [t for t in teams if t.id in exact_ids] if exact_ids else [t for t in teams if normalized in compact(t.name)]
-        return [{"id": t.id, "name": t.name, "logo": t.logo,
-                 "external_ids": [s.external_id for s in sources if s.team_id == t.id],
-                 "exact": t.id in exact_ids} for t in matched[:20]]
+        teams, sources, aliases = await self._team_catalog()
+        return await asyncio.to_thread(
+            search_team_catalog, teams, sources, aliases, term
+        )
 
     async def default_ids(self, names):
-        ids = set()
-        for name in names:
-            choices = [t for t in await self.search(name) if t["exact"]]
-            if len(choices) == 1:
-                ids.add(choices[0]["id"])
-        return ids
+        teams, sources, aliases = await self._team_catalog()
+        return await asyncio.to_thread(
+            default_team_ids, teams, sources, aliases, tuple(names)
+        )
 
     async def watched(self, defaults, manual_ids=()):
         default_ids = await self.default_ids(defaults)
-        async with self.sessions() as session:
-            followed = set((await session.scalars(select(ScheduleFollow.team_id).distinct())).all())
-            refs = {s.external_id: s.team_id for s in (await session.scalars(select(ScheduleTeamSource))).all()}
-            events = (await session.scalars(select(ScheduleEvent))).all()
-        ids = default_ids | followed
-        now = int(time.time())
-        selected = []
-        for row in events:
-            event = EventInfo.from_dict(json.loads(row.payload))
-            if event_is_active(event, now) and (event.is_major_tier or event.event_id in manual_ids or
-                    any(refs.get(ref["external_id"]) in ids for ref in event.team_refs)):
-                selected.append(event)
-        known = {e.event_id for e in selected}
-        catalog_ids = {e.id for e in events}
-        selected += [EventInfo(event_id=eid, name=f"赛事 {eid}", status="live")
-                     for eid in manual_ids if eid not in known and eid not in catalog_ids]
+        followed = await self._followed_team_ids()
+        _teams, sources, _aliases = await self._team_catalog()
+        events = await self._event_catalog()
         # Match IDs are globally unique within 5E; parent/stage copies are deduped at ingestion.
-        return sorted(selected, key=lambda e: (e.start_ts, e.event_id)), default_ids
+        selected = await asyncio.to_thread(
+            select_watched_events,
+            events,
+            sources,
+            default_ids | followed,
+            tuple(manual_ids or ()),
+            int(time.time()),
+        )
+        return selected, default_ids
 
     async def has_catalog(self):
-        async with self.sessions() as session:
-            return await session.scalar(select(ScheduleEvent.id).limit(1)) is not None
+        return bool(await self._event_catalog())
 
     async def due_team(self, default_names):
         ids = await self.default_ids(default_names)
@@ -115,11 +179,11 @@ class ScheduleStore:
             ids |= set((await session.scalars(select(ScheduleFollow.team_id).distinct())).all())
             if not ids:
                 return None
-            row = (await session.execute(select(ScheduleTeam, ScheduleTeamSource)
+            row = (await session.execute(select(ScheduleTeam.id, ScheduleTeamSource.external_id)
                 .join(ScheduleTeamSource, ScheduleTeam.id == ScheduleTeamSource.team_id)
                 .where(ScheduleTeam.id.in_(ids), ScheduleTeam.discovery_at <= int(time.time()))
                 .order_by(ScheduleTeam.discovery_at, ScheduleTeam.id).limit(1))).first()
-            return (row[0].id, row[1].external_id) if row else None
+            return (row[0], row[1]) if row else None
 
     async def delay_team(self, team_id, seconds):
         async with self.lock, self.sessions() as session, session.begin():
@@ -221,6 +285,8 @@ class ScheduleStore:
                     text += "\n" + " · ".join(f"{m['name']} {m['score1']}:{m['score2']}" for m in item["maps"]
                         if m["status"] == "finished" and m["score1"] is not None and m["score2"] is not None)
                 await self._queue_delivery(session, item, revision, text, groups, now)
+        # _team() can add teams/aliases while ingesting match participants.
+        self.invalidate_team_catalog()
 
     async def claim_delivery(self, default_groups, personal_groups):
         now = int(time.time())

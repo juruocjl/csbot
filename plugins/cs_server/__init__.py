@@ -1550,7 +1550,14 @@ class SteamStatusResponse(BaseModel):
     data: list[SteamStatusItem] = Field(..., description="筛选后的群成员状态")
 
 
-async def _fetch_steam_status_payload() -> dict:
+def _describe_steam_status_exception(exc: BaseException) -> str:
+    """TimeoutError 等异常的 ``str()`` 可能为空，补上类型名便于排障。"""
+    message = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {message}" if message else name
+
+
+async def _fetch_steam_status_payload(log_error: bool = True) -> dict:
     if not config.cs_steam_monitor_url:
         raise HTTPException(status_code=503, detail="cs_steam_monitor_url 未配置")
 
@@ -1564,8 +1571,14 @@ async def _fetch_steam_status_payload() -> dict:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Fetch steam monitor failed", exc_info=exc)
-        raise HTTPException(status_code=502, detail=f"拉取状态失败: {exc}")
+        detail = _describe_steam_status_exception(exc)
+        # cs_watcher 自行按连续失败次数防抖；其余调用方（HTTP API）保持原有
+        # ERROR 日志行为，避免短暂超时在防抖阈值前直接触发 Matrix 告警。
+        if log_error:
+            logger.error("Fetch steam monitor failed", exc_info=exc)
+        else:
+            logger.debug(f"Fetch steam monitor failed: {detail}")
+        raise HTTPException(status_code=502, detail=f"拉取状态失败: {detail}")
 
     if not isinstance(payload, dict):
         raise HTTPException(status_code=502, detail="上游返回格式错误")

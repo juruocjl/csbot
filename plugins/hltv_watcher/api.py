@@ -46,4 +46,5 @@ def register_schedule_api(app, get_current_user, get_current_admin, runtime_conf
             if await session.get(ScheduleTeam, teamId) is None or not compact(alias):
                 raise HTTPException(400, "无效的队伍或别名")
             await session.merge(ScheduleTeamAlias(alias=compact(alias), team_id=teamId))
+        schedule_store.invalidate_team_catalog()
         return {"success": True}

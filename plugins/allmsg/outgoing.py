@@ -129,6 +129,11 @@ def searchable_message(payload: list) -> Message:
     return result
 
 
+def decode_outbound_payload(payload_json: str) -> Message:
+    """Decode a possibly base64-heavy outbox payload outside the event loop."""
+    return searchable_message(json.loads(payload_json))
+
+
 async def drain(bot: Bot):
     async with _drain_lock:
         await _drain(bot)
@@ -137,14 +142,24 @@ async def drain(bot: Bot):
 async def _drain(bot: Bot):
     from . import insert_message, db
     store = state_store()
-    for row in store.rows("SELECT * FROM outbound WHERE status='sent' AND bot_id=? ORDER BY created_at LIMIT 50", (str(bot.self_id),)):
+    rows = await asyncio.to_thread(
+        store.rows,
+        "SELECT * FROM outbound WHERE status='sent' AND bot_id=? ORDER BY created_at LIMIT 50",
+        (str(bot.self_id),),
+    )
+    for row in rows:
         try:
             sid = f"group_{row['group_id']}_{row['bot_id']}"
-            await insert_message(bot, row["message_id"], sid, row["created_at"], searchable_message(json.loads(row["payload"])),strict_index=True)
+            message = await asyncio.to_thread(decode_outbound_payload, row["payload"])
+            await insert_message(bot, row["message_id"], sid, row["created_at"], message,strict_index=True)
             record_id = await db.get_id_by_mid(
                 row["message_id"], row["group_id"], timestamp=row["created_at"], sid=sid,
             )
-            store.execute("UPDATE outbound SET status='indexed',record_id=?,payload='[]' WHERE id=?", (record_id, row["id"]))
+            await asyncio.to_thread(
+                store.execute,
+                "UPDATE outbound SET status='indexed',record_id=?,payload='[]' WHERE id=?",
+                (record_id, row["id"]),
+            )
         except Exception:
             logger.exception("outgoing archive indexing failed; retained for retry")
 
@@ -184,17 +199,22 @@ def install():
             data = await rewrite_media_payload(api, data)
             result = await original(self, api, **data)
             if api == "delete_msg":
-                state_store().execute("UPDATE outbound SET recalled_at=? WHERE bot_id=? AND message_id=?",
-                                      (int(time.time()),str(self.self_id), data.get("message_id")))
+                await asyncio.to_thread(
+                    state_store().execute,
+                    "UPDATE outbound SET recalled_at=? WHERE bot_id=? AND message_id=?",
+                    (int(time.time()),str(self.self_id), data.get("message_id")),
+                )
             return result
         raw = data.get("messages", data.get("message", []))
         if isinstance(raw,str) and data.get("auto_escape"):
             raw=MessageSegment.text(raw)
-        payload = freeze_message(raw)
+        payload = await asyncio.to_thread(freeze_message, raw)
         from . import snapshot_outgoing_ats
         await snapshot_outgoing_ats(self,str(gid),payload)
         store = state_store()
-        key = store.stage(str(self.self_id), str(gid), api, payload, current_run.get())
+        key = await asyncio.to_thread(
+            store.stage, str(self.self_id), str(gid), api, payload, current_run.get()
+        )
         data = dict(data)
         field = 'messages' if 'messages' in data else 'message'
         data[field] = wire_message(data.get(field, []))
@@ -204,11 +224,16 @@ def install():
         except Exception as exc:
             # Transport failures may have delivered: do not label them confirmed failures.
             failed=isinstance(exc,ActionFailed)
-            store.execute("UPDATE outbound SET status=?,error=?,payload=CASE WHEN ? THEN '[]' ELSE payload END WHERE id=?",
-                          ("failed" if failed else "unknown",type(exc).__name__,failed,key))
+            await asyncio.to_thread(
+                store.execute,
+                "UPDATE outbound SET status=?,error=?,payload=CASE WHEN ? THEN '[]' ELSE payload END WHERE id=?",
+                ("failed" if failed else "unknown",type(exc).__name__,failed,key),
+            )
             raise
         mid = result.get("message_id") if isinstance(result, dict) else None
-        store.outbound_result(key, int(mid) if mid is not None else None)
+        await asyncio.to_thread(
+            store.outbound_result, key, int(mid) if mid is not None else None
+        )
         if mid is not None:
             await drain(self)
         return result
