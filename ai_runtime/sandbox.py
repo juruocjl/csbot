@@ -334,7 +334,8 @@ class ScriptSandbox:
             if line.startswith("CSBOT_ARTIFACT:"):
                 value=json.loads(line.removeprefix("CSBOT_ARTIFACT:"))
                 filename=value["name"]
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}\.(png|jpg|jpeg|txt|csv|json|html)",filename):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}\.(png|jpe?g|gif|webp|txt|csv|json|html)",
+                                    filename, re.IGNORECASE):
                     raise ValueError("invalid artifact name")
                 data=base64.b64decode(value["data"],validate=True)
                 if len(data)>2*1024**2 or len(files)>=8:
@@ -343,12 +344,15 @@ class ScriptSandbox:
                 path.write_bytes(data)
                 files.append(str(path.resolve()))
                 if value.get('send'):
-                    if path.suffix not in {'.png','.jpg','.jpeg'}:raise ValueError('Only images can be submitted')
-                    from PIL import Image
-                    with Image.open(path) as image:
-                        if image.format not in {'PNG','JPEG'}:raise ValueError('Only PNG/JPEG content can be submitted')
-                        if image.width*image.height>16_000_000:raise ValueError('Generated image exceeds pixel budget')
-                        image.verify()
+                    if path.suffix.lower() not in {'.png','.jpg','.jpeg','.gif','.webp'}:raise ValueError('Only images can be submitted')
+                    from PIL import Image, UnidentifiedImageError
+                    try:
+                        with Image.open(path) as image:
+                            if image.format not in {'PNG','JPEG','GIF','WEBP'}:raise ValueError('Only PNG/JPEG/GIF/WebP content can be submitted')
+                            if image.width*image.height>16_000_000:raise ValueError('Generated image exceeds pixel budget')
+                            image.verify()
+                    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError):
+                        raise ValueError('invalid image content') from None
                     deliver.append({'path':str(path.resolve()),'caption':str(value.get('caption',''))[:200]})
             else:
                 lines.append(line)

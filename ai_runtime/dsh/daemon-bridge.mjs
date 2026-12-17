@@ -697,7 +697,7 @@ export function apply(ctx) {
   // through `exec.agent.session.id`, so no cross-conversation state is shared.
   ctx.tools.register({
     name: 'execute_python',
-    description: 'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small local result file (returned under artifacts) for read/read_image; it is never sent automatically — call send_image with that path when the user should receive it.',
+    description: 'Run Python in a disposable isolated container (45s, 192 MiB, no internet). Use import csdata; csdata.catalog(), csdata.call(name, **params), csdata.query(sql, params, source="main"|"game"), csdata.search(query), csdata.block(id), csdata.image(id). Read DATA.md first. Print concise results. csdata.artifact(path) exports a small local result file (PNG/JPEG/GIF/WEBP/TXT/CSV/JSON/HTML; animated GIF/WebP frames are preserved) under artifacts for read/read_image; it is never sent automatically — call send_image with that path when the user should receive it.',
     parameters: {type: 'object', properties: {code: {type: 'string'}}, required: ['code'], additionalProperties: false},
     output: {schema: {type: 'object'}, render: (_, value) => [{type: 'text', text: JSON.stringify(value)}]},
     async execute(args, exec) {

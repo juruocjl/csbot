@@ -110,9 +110,9 @@ print(csdata.image("消息里[image:...]的ID"))
 
 画图前调用 `csdata.configure_plot()`，然后 `import matplotlib.pyplot as plt`，启用无显示器绘图和内置中文字体。用真实查询结果作图，说明时间范围、单位和样本数。
 
-可用 matplotlib 生成图表，再 `csdata.artifact("chart.png")` 导出。每文件最多 2 MiB、每脚本最多 8 个，仅 PNG/JPEG/TXT/CSV/JSON/HTML；文件名用英文字母、数字、下划线或短横线。工具返回宿主机只读路径，可用 read/read_image 复核。这些临时结果在该会话下一轮开始时清理；需要时重新计算。不要把脚本、数据库连接或内部路径放进普通群聊回复。
+可用 matplotlib 生成图表，再 `csdata.artifact("chart.png")` 导出。每文件最多 2 MiB、每脚本最多 8 个，仅 PNG/JPEG/GIF/WEBP/TXT/CSV/JSON/HTML（后缀大小写均可）；文件名用英文字母、数字、下划线或短横线。多帧循环 GIF/WebP 会按原始字节保留全部帧。工具返回宿主机只读路径，可用 read/read_image 复核。这些临时结果在该会话下一轮开始时清理；需要时重新计算。不要把脚本、数据库连接或内部路径放进普通群聊回复。
 
-需要把图实际交给用户时，必须再调用一次 `send_image` 并传入上一步返回的 `file_path`。`csdata.artifact(...)` 本身只导出本地文件（不存在 `send=True`），`artifacts` 里的路径可直接 `read_image` 复核或 `read` 检查；只有成功调用 `send_image` 才算发出。不要只回复本地文件路径，也不要在未成功发送时声称图已发出。
+需要把图实际交给用户时，必须再调用一次 `send_image` 并传入上一步返回的 `file_path`。`csdata.artifact(...)` 本身只导出本地文件，不会自动发送（`send=True` 也仅对图片做即时校验，仍需再调用 `send_image`），`artifacts` 里的路径可直接 `read_image` 复核或 `read` 检查；只有成功调用 `send_image` 才算发出。不要只回复本地文件路径，也不要在未成功发送时声称图已发出。
 
 需要生成创意插画、表情包、场景图或头像时，调用原生 `generate_image` 工具（`gpt-image-2.6-sunburst`）。它只生成或修改图片并落盘到本地 `file_path`，**不会自动发送**；返回 `delivered: false` 只表示已落盘，可先 `read_image` 复核或继续修改，要发给用户必须再调用 `send_image`。每轮最多生成 4 张（与发送预算相互独立）。
 

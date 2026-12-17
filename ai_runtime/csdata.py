@@ -64,13 +64,18 @@ def configure_plot():
 
 
 def artifact(path, *, send=False, caption=""):
-    """Export a bounded PNG/JPEG/text/CSV/JSON/HTML result for this invocation."""
+    """Export a bounded PNG/JPEG/GIF/WebP/text/CSV/JSON/HTML result.
+
+    The file stays local to this invocation; ``send=True`` only validates that
+    an image could be submitted, it never sends anything by itself.
+    """
     file = Path(path)
     if file.is_symlink() or not file.is_file() or file.stat().st_size > 2*1024**2:
         raise ValueError("artifact must be a regular file <=2 MiB")
-    if file.suffix.lower() not in {".png",".jpg",".jpeg",".txt",".csv",".json",".html"}:
-        raise ValueError("unsupported artifact type")
-    if send and file.suffix.lower() not in {'.png','.jpg','.jpeg'}:
-        raise ValueError('Only PNG/JPEG can be submitted as chat images')
+    suffix = file.suffix.lower()
+    if suffix not in {".png",".jpg",".jpeg",".gif",".webp",".txt",".csv",".json",".html"}:
+        raise ValueError("unsupported artifact type (supported: PNG/JPEG/GIF/WebP/TXT/CSV/JSON/HTML)")
+    if send and suffix not in {'.png','.jpg','.jpeg','.gif','.webp'}:
+        raise ValueError('Only PNG/JPEG/GIF/WebP can be submitted as chat images')
     print("CSBOT_ARTIFACT:"+json.dumps({"name":file.name,"data":base64.b64encode(file.read_bytes()).decode(),
                                       "send":bool(send),"caption":str(caption)[:200]}))

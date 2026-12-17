@@ -724,7 +724,9 @@ class SourceWiringTests(unittest.TestCase):
             self.assertNotEqual(found, -1, needle)
             return found
 
-        staged = position("key = store.stage(")
+        # store.stage is offloaded through asyncio.to_thread; the call site is
+        # what must still run before the wire payload is rewritten.
+        staged = position("store.stage, str(self.self_id)")
         wire = position("data[field] = wire_message(")
         rewrite = source.find("data = await rewrite_media_payload(api, data)", wire)
         self.assertNotEqual(rewrite, -1, "wire payload must be rewritten right after wire_message")
