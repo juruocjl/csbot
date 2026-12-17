@@ -221,8 +221,8 @@ total_simulations = 0.0
 try:
     results, total_simulations = _validate_loaded_results(*parse_simulation_results(file_path))
     logger.info(f"已加载 {total_simulations} 个模拟结果")
-except:
-    logger.error("未能加载模拟结果")
+except Exception as exc:
+    logger.warning(f"未能加载模拟结果: {exc}")
 
 
 def homework_teams_text(teams_json: str) -> str:
