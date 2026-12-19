@@ -358,7 +358,8 @@ def render_profile(env):
                         if context_window is None:
                             context_window=(int(context_default) if context_default else 65536)
                         models.append({"id":ident,"contextWindow":context_window,
-                                       "maxTokens":8192,"inputModalities":["text"]})
+                                       "maxTokens":8192,
+                                       "inputModalities":["text","image"] if env.get("CSBOT_VISION")=="1" else ["text"]})
                     deepseek_config["models"]=models
                     profile[index]={"id":"llm-deepseek","config":deepseek_config}
                 else:
@@ -775,7 +776,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
                                         secrets=(api_key,effective_api_key,
                                                  os.getenv("DEEPSEEK_API_KEY",""),
                                                  os.getenv("CSBOT_SEARCH_API_KEY","")))
-                                logger.warning("DSH 轮内已切换纯文本兜底（code=%s, to=%s, tripped=%s）",
+                                logger.warning("DSH 轮内已切换多模态兜底（code=%s, to=%s, tripped=%s）",
                                                str(event.get("code") or "UNKNOWN"),
                                                str(event.get("toModel") or model),
                                                bool(summary and summary.get("tripped")))
@@ -875,15 +876,14 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 effective_api_key=fallback_route["api_key"]
                 effective_provider=fallback_route["provider"]
                 effective_model=fallback_route["model"]
-                vision=False
     fallback_active=route_mode=="fallback"
     probe_lease=(route_decision or {}).get("lease_id")
-    # Sending a picture is a text-model capability: it survives the deepseek-flash
+    # Sending a picture is a language-model capability: it survives the deepseek-flash
     # fallback (charts, already-authorized group images) and never spends the
     # generate_image budget. Memory-only turns and non-delivery channels stay off.
     image_send_enabled=bool(not memory_only and on_images is not None
                             and enable_image_send is not False)
-    # HTML → PNG rendering stays available during the text-only fallback; it is
+    # HTML → PNG rendering stays available during the multimodal fallback; it is
     # disabled only for offline memory maintenance or an explicit operator switch.
     html_render_enabled=bool(not memory_only
                              and os.getenv("CS_AI_HTML_RENDER_ENABLE","1").strip()!="0")
@@ -939,15 +939,13 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 context=context.replace('"base_persona_this_turn": "dragon"', '"base_persona_this_turn": "fish"')
             system_prompt=build_system_prompt(active_base_persona)+f"\n当前接入的模型标识是 {effective_model}；问到具体型号时以此为准，不猜测其他版本。\n"
             if fallback_active:
-                # Honest capability downgrade: no original-image access, no image tools.
+                # Only OpenAI image generation is unavailable on the fallback route;
+                # viewing images, charts, HTML rendering and sending still work.
                 system_prompt+=(
-                    "\n【本轮降级说明】OpenAI 主通道近期连续失败，本轮已自动切换到国内直连的纯文本模型 "
-                    f"{effective_model}，以先保证回复可用。请如实告知用户当前模型已降级；"
-                    "你没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过图片或已经生成图片。"
-                    "机器人数据截图可改用 csdata.image(id) 读取文本 metadata；统计图表仍可用 execute_python + matplotlib；"
-                    "统计图表（execute_python）与历史群图仍可调用 send_image 发送，render_html_image 渲染 HTML 长图仍可用"
-                    "（经 send_image 发送），仅禁用 generate_image 与 read_image。"
-                    "本轮不要调用 generate_image 或 read_image。\n")
+                    "\n【本轮降级说明】OpenAI 主通道近期连续失败，当前已临时降级到国内直连的多模态模型 "
+                    f"{effective_model}，以先保证回复可用。请如实告知用户当前模型已降级，不要自称原模型；"
+                    "仍支持看图（read_image）、图表（execute_python）、HTML 渲染（render_html_image）与 send_image，"
+                    "仅禁用 OpenAI 生图/改图（generate_image）。本轮不要调用 generate_image。\n")
             env=_child_env(root)
             env.update({"DSH_HOME":str(root/"harness"),
                  "DSH_CONTEXT_WINDOW":context_window,
@@ -1081,7 +1079,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             html_render_calls=0
             issue_report_calls=0
             # Capability stays off for memory-only turns and when the operator
-            # disabled it; it survives a deepseek-flash fallback (text-only tool).
+            # disabled it; it survives a deepseek-flash fallback.
             browser_fetch_enabled=bool(not memory_only and env.get("CSBOT_WEB_ENABLED")=="1"
                                        and env.get("CSBOT_BROWSER_FETCH_ENABLED")!="0")
             usage_events=[]
@@ -1125,7 +1123,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 # A step retried on deepseek-flash may still hold
                                 # the old OpenAI tool schema: never spend a request
                                 # after the turn already moved channels.
-                                raise ValueError('OpenAI 主通道本轮已临时故障并切换到纯文本兜底，当前无法生成或修改图片；请如实告知用户，不要重复调用。')
+                                raise ValueError('OpenAI 主通道本轮已临时故障并切换到国内直连的多模态模型兜底，仅禁用 OpenAI 生图/改图（generate_image），当前无法生成或修改图片；请如实告知用户，不要重复调用。')
                             if not image_gen_enabled:
                                 raise ValueError('image generation is not enabled')
                             if generated_images>=4:
@@ -1388,7 +1386,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                         secrets=(api_key,effective_api_key,
                                                  env.get("DEEPSEEK_API_KEY",""),
                                                  env.get("CSBOT_SEARCH_API_KEY","")))
-                                logger.warning("DSH 轮内已切换纯文本兜底（code=%s, to=%s, tripped=%s）",
+                                logger.warning("DSH 轮内已切换多模态兜底（code=%s, to=%s, tripped=%s）",
                                                str(event.get("code") or "UNKNOWN"),
                                                str(event.get("toModel") or effective_model),
                                                bool(summary and summary.get("tripped")))

@@ -726,7 +726,7 @@ console.log('html-render-helpers-ok');
                 self.assertIn("render_html_image file_path", source)
                 self.assertIn("HTML render budget exhausted (at most ${HTML_RENDER_MAX_CALLS_PER_TURN} renders per turn).", source)
                 self.assertIn("CSBOT_HTML_RENDER_ENABLED", source)
-                self.assertIn("render_html_image 渲染 HTML 长图与 send_image 仍可用", source)
+                self.assertIn("HTML 渲染（render_html_image）与 send_image", source)
         self.assertIn("allow.add('render_html_image')", bridge)
         self.assertIn("allow.add('render_html_image')", daemon)
         self.assertIn("allow.has('render_html_image')", bridge)

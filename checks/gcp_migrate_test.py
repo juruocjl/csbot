@@ -877,6 +877,9 @@ class DaemonSourceContractTests(unittest.TestCase):
             self.assertNotIn(name, text, name)
         self.assertIn("resolveDaemonConfig", text)
         self.assertIn("invokedDirectly", text)
+        # DeepSeek fallback/aux routes must advertise the multimodal capability
+        # the plugin enables, while an explicit vision-off env keeps text-only.
+        self.assertIn("const deepseekModalities = config.vision ? ['text', 'image'] : ['text'];", text)
 
     def test_bridge_is_loopback_bearer_protected(self):
         text = (REPO / "ai_runtime/dsh/daemon-bridge.mjs").read_text(encoding="utf-8")
@@ -1117,6 +1120,12 @@ class DaemonConfigDerivationTests(unittest.TestCase):
         self.assertEqual(config["auxApiKey"], "")
         self.assertEqual(config["fallbackProvider"], "")
         self.assertEqual(config["fallbackApiKey"], "")
+
+    def test_vision_defaults_on_and_honors_explicit_off(self):
+        self.assertTrue(self.resolve({}).get("vision"))
+        self.assertTrue(self.resolve({"CSBOT_VISION": "1"})["vision"])
+        self.assertFalse(self.resolve({"CSBOT_VISION": "0"})["vision"])
+        self.assertFalse(self.resolve({"CS_AI_VISION": "0"})["vision"])
 
     def test_native_deepseek_primary(self):
         config = self.resolve({

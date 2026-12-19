@@ -12,6 +12,7 @@ Covers the spec's acceptance matrix:
   3. `output_guard` review replacement and `ai_usage` scene attribution
   4. live `steer` delivered mid-turn
   5. OpenAI 503 -> seamless `deepseek-flash` fallback inside the same turn
+     (read_image stays available; only generate_image is refused)
   6. cross-scope memory isolation and read-only birthday borrowing
   7. WebUI default read-only protection (gateway write classifier)
   8. `web_fetch_browser` rendering/SSRF/disabled-capability via the per-turn RPC
@@ -42,6 +43,8 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+
+from PIL import Image
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -145,6 +148,19 @@ def _deepseek_text_events(text: str) -> list[dict]:
     ]
 
 
+def _deepseek_tool_events(name: str, arguments: dict) -> list[dict]:
+    _CALL_SEQ.append(_CALL_SEQ[-1] + 1 if _CALL_SEQ else 1)
+    call = {"index": 0, "id": f"call_ds_fixture_{_CALL_SEQ[-1]}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
+    return [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]},
+                      "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"prompt_tokens": 150, "completion_tokens": 12, "total_tokens": 162,
+                                  "prompt_cache_hit_tokens": 50, "prompt_cache_miss_tokens": 100}},
+    ]
+
+
 class _Base(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -218,9 +234,17 @@ class DeepSeekProvider(_Base):
         body = self._body()
         DEEPSEEK.calls.append({"path": self.path, "body": body,
                                "authorization": self.headers.get("Authorization", "")})
+        if self.path.endswith("/files"):
+            # Exercise the adapter's Files-to-base64 fallback; a failed upload
+            # must not consume the next chat script entry.
+            self._json_error(404, "fixture Files API unavailable")
+            return
         entry = DEEPSEEK.next()
         if entry[0] == "text":
             self._sse(_deepseek_text_events(entry[1]))
+            return
+        if entry[0] == "tool":
+            self._sse(_deepseek_tool_events(entry[1], entry[2]))
             return
         raise AssertionError(f"unknown DeepSeek script entry: {entry!r}")
 
@@ -753,6 +777,34 @@ async def main() -> None:
             assert breaker.snapshot()["state"] == "open", breaker.snapshot()
             assert DEEPSEEK.calls and DEEPSEEK.calls[-1]["path"].endswith("/chat/completions")
             passed("OpenAI 503 switches the live step to deepseek-flash and trips the breaker")
+
+            # 4b) Mid-turn fallback keeps read_image while only the OpenAI-backed
+            #     generate_image is refused, even though the schema was frozen
+            #     before the switch.
+            fallback_image = root / "fallback-read.png"
+            Image.new("RGB", (16, 16), (10, 20, 30)).save(fallback_image)
+            breaker_img = OpenAICircuitBreaker(cooldown_seconds=240.0)
+            OPENAI.reset([("error", 503, "upstream unavailable")])
+            DEEPSEEK.reset([
+                ("tool", "generate_image", {"prompt": "画一只鲸鱼"}),
+                ("tool", "read_image", {"file_path": str(fallback_image)}),
+                ("text", "生图不可用，但图已经看过了。"),
+            ])
+            result = await run("d" * 64, "画只鲸鱼并看看这张图", remember=True,
+                               read_paths=[str(fallback_image)], breaker=breaker_img)
+            assert result["reason"]["kind"] == "completed", result["reason"]
+            assert result["fallback"]["mode"] == "mid_turn_fallback", result["fallback"]
+            assert len(_tool_calls(result, "generate_image")) == 1, _tool_calls(result)
+            assert len(_tool_calls(result, "read_image")) == 1, _tool_calls(result)
+            tool_text = _tool_result_text(result)
+            assert "仅禁用 OpenAI 生图/改图（generate_image）" in tool_text, tool_text[:900]
+            assert "无法查看原图" not in tool_text, tool_text[:900]
+            assert "image/png" in tool_text, tool_text[:900]
+            chat = [call for call in DEEPSEEK.calls
+                    if call["path"].endswith("/chat/completions")]
+            assert any("image_url" in json.dumps(call["body"], ensure_ascii=False)
+                       for call in chat), [call["body"] for call in chat]
+            passed("mid-turn fallback refuses generate_image but still reads and sends images")
 
             # 5) Cross-scope memory isolation + read-only birthday borrowing.
             group_scope = scope_key("qq", GROUP_ID, "")

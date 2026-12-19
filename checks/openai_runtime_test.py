@@ -454,7 +454,7 @@ class RenderProfileTest(unittest.TestCase):
                     "id": "deepseek-flash",
                     "contextWindow": 65536,
                     "maxTokens": 8192,
-                    "inputModalities": ["text"],
+                    "inputModalities": ["text", "image"],
                 }
             ],
         )

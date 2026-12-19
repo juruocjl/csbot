@@ -7,11 +7,11 @@ external network, no real credentials, no production state, no QQ traffic.
 
 Covers the acceptance matrix from `spec.md` section 4.2:
   1. mid-turn seamless fallback + breaker trip
-  2. trip-open turns go straight to DeepSeek with degraded tools
+  2. trip-open turns go straight to DeepSeek, keep read_image, drop generate_image
   3. half-open probe recovery closes the breaker
   4. half-open probe failure re-opens and the turn still succeeds
   5. tool side effects are never replayed by the retried step
-  6. image tools are refused honestly instead of looping
+  6. generate_image is refused while read_image still works in degraded mode
   7. cross-provider history (image + reasoning blocks) stays usable
   8. business 400 never triggers fallback or a trip
   9. birthday scene attribution and compaction fallback
@@ -240,6 +240,11 @@ class DeepSeekProvider(_Base):
         body = self._body()
         DEEPSEEK.calls.append({"path": self.path, "body": body,
                                "authorization": self.headers.get("Authorization", "")})
+        if self.path.endswith("/files"):
+            # Exercise the adapter's documented Files-to-base64 fallback: a
+            # failed upload must not consume the next chat script entry.
+            self._json_error(404, "fixture Files API unavailable")
+            return
         entry = DEEPSEEK.next()
         if entry[0] == "text":
             self._sse(_deepseek_text_events(entry[1]))
@@ -376,21 +381,25 @@ async def main() -> None:
             assert DEEPSEEK.calls and DEEPSEEK.calls[-1]["path"].endswith("/chat/completions")
             print("PASS: mid-turn 503 falls back to deepseek-flash, native retry capped at 1, breaker tripped")
 
-            # 2) Inside the cooldown the next turn never touches OpenAI, and the
-            #    degraded tool schema / system prompt are honest about it.
+            # 2) Inside the cooldown the next turn never touches OpenAI. The
+            #    multimodal fallback keeps read_image but still drops the
+            #    OpenAI-backed generate_image tool and states the downgrade.
             OPENAI.calls.clear()
             DEEPSEEK.reset([("text", "熔断直降回复。")])
-            result = await run("下一轮呢？", scope="fallback-mid-turn", breaker=breaker)
+            result = await run("下一轮呢？", scope="fallback-mid-turn", breaker=breaker,
+                               vision=True)
             assert len(OPENAI.calls) == 0, len(OPENAI.calls)
             assert result["fallback"]["mode"] == "circuit_open_fallback", result["fallback"]
             assert ("deepseek", FALLBACK_MODEL, "chat") in _usage_by(result)
             deepseek_body = DEEPSEEK.calls[-1]["body"]
             tools = _tool_names(deepseek_body)
             assert "generate_image" not in tools, tools
-            assert "read_image" not in tools, tools
+            assert "read_image" in tools, tools
             prompt = _system_text(deepseek_body)
-            assert FALLBACK_MODEL in prompt and "降级" in prompt, prompt[:500]
-            print("PASS: trip-open turn skips OpenAI entirely, drops image tools, states the downgrade")
+            assert FALLBACK_MODEL in prompt and "多模态模型" in prompt, prompt[:500]
+            assert "仍支持看图（read_image）" in prompt, prompt[:500]
+            assert "仅禁用 OpenAI 生图/改图（generate_image）" in prompt, prompt[:500]
+            print("PASS: trip-open turn skips OpenAI, keeps read_image, drops generate_image")
 
             # 3) After the cooldown one probe is admitted; success closes it.
             clock[0] = 241.0
@@ -436,27 +445,36 @@ async def main() -> None:
             assert "工具结果已保留" in json.dumps(result["messages"], ensure_ascii=False)
             print("PASS: completed tool call is executed exactly once across the fallback retry")
 
-            # 6) Image tools are refused with honest guidance instead of looping.
+            # 6) In mid-turn degraded mode generate_image is refused, while
+            #    read_image still returns the image to the fallback model.
+            from PIL import Image
+            tools_image = state_dir / "tools-fixture.png"
+            Image.new("RGB", (16, 16), (10, 20, 30)).save(tools_image)
             OPENAI.reset([("error", 503, "upstream unavailable")])
             DEEPSEEK.reset([
                 ("tool", "generate_image", {"prompt": "画一只鲸鱼"}),
-                ("tool", "read_image", {"file_path": "DATA.md"}),
-                ("text", "当前无法生图或看图，已如实说明。"),
+                ("tool", "read_image", {"file_path": str(tools_image)}),
+                ("text", "生图不可用，但图片已经看过了。"),
             ])
             result = await run("画只鲸鱼并看看那张图", scope="fallback-tools-denied",
+                               vision=True, read_paths=[str(tools_image)],
                                breaker=_clock_breaker([0.0], cooldown_seconds=240.0))
             assert result["reason"]["kind"] == "completed"
             assert len(_tool_calls(result, "generate_image")) == 1, _tool_calls(result)
             assert len(_tool_calls(result, "read_image")) == 1, _tool_calls(result)
             tool_text = _tool_result_text(result)
             assert "无法生成或修改图片" in tool_text, tool_text[:800]
-            assert "无法查看原图" in tool_text, tool_text[:800]
+            assert "仅禁用 OpenAI 生图/改图（generate_image）" in tool_text, tool_text[:800]
+            assert "无法查看原图" not in tool_text, tool_text[:800]
             assert not any("/images" in call["path"] for call in OPENAI.calls)
-            print("PASS: generate_image / read_image are refused in degraded mode without extra loop")
+            chat_requests = [call for call in DEEPSEEK.calls
+                             if call["path"].endswith("/chat/completions")]
+            assert any("image_url" in json.dumps(call["body"], ensure_ascii=False)
+                       for call in chat_requests), chat_requests[-1]["body"]
+            print("PASS: generate_image is refused, read_image works, and the image reaches DeepSeek")
 
             # 7) Cross-provider history: image + reasoning blocks from OpenAI must
-            #    stay usable on the text-only fallback and again after recovery.
-            from PIL import Image
+            #    stay usable on the multimodal fallback and again after recovery.
             image_path = state_dir / "history-fixture.png"
             Image.new("RGB", (16, 16), (10, 20, 30)).save(image_path)
             OPENAI.reset([
@@ -472,16 +490,23 @@ async def main() -> None:
 
             OPENAI.reset([("error", 503, "upstream unavailable")])
             DEEPSEEK.reset([("text", "带着历史继续聊，没有报错。")])
-            second = await run("继续聊", scope="fallback-history",
+            second = await run("继续聊", scope="fallback-history", vision=True,
                                breaker=_clock_breaker([0.0], cooldown_seconds=0.0))
             assert second["fallback"]["mode"] == "mid_turn_fallback", second["fallback"]
-            deepseek_body = json.dumps(DEEPSEEK.calls[-1]["body"], ensure_ascii=False)
-            assert "image_url" not in deepseek_body, deepseek_body[:800]
-            assert "data:image" not in deepseek_body, deepseek_body[:800]
+            chat_requests = [call for call in DEEPSEEK.calls
+                             if call["path"].endswith("/chat/completions")]
+            deepseek_bodies = [json.dumps(call["body"], ensure_ascii=False)
+                               for call in chat_requests]
+            # Files uploads fail against the fixture, so the adapter keeps the
+            # historical image via its inline base64 fallback.
+            assert any("image_url" in body or "file_id" in body
+                       for body in deepseek_bodies), deepseek_bodies[-1][:800]
+            assert any("data:image" in body or "file_id" in body
+                       for body in deepseek_bodies), deepseek_bodies[-1][:800]
 
             OPENAI.reset([("text", "第三轮主通道恢复。")])
             DEEPSEEK.calls.clear()
-            third = await run("第三轮", scope="fallback-history",
+            third = await run("第三轮", scope="fallback-history", vision=True,
                               breaker=_clock_breaker([0.0], cooldown_seconds=0.0))
             assert third["fallback"]["mode"] == "primary", third["fallback"]
             assert "第三轮主通道恢复" in json.dumps(third["messages"], ensure_ascii=False)

@@ -561,7 +561,7 @@ class RenderProfileFallbackTest(unittest.TestCase):
                 "id": "deepseek-flash",
                 "contextWindow": 65536,
                 "maxTokens": 8192,
-                "inputModalities": ["text"],
+                "inputModalities": ["text", "image"],
             }],
         )
         self.assertNotIn("summarizeProvider", self.plugin(profile, "mneme")["config"])
@@ -601,6 +601,20 @@ class RenderProfileFallbackTest(unittest.TestCase):
         self.assertNotIn("summarizeProvider", mneme)
         self.assertNotIn("summarizeModel", mneme)
         self.assertFalse(self.plugin(profile, "llm-deepseek").get("disabled", False))
+
+    def test_vision_off_keeps_deepseek_routes_text_only(self):
+        profile = self.profile(
+            CSBOT_VISION="0",
+            CSBOT_AUX_PROVIDER="deepseek-official",
+            CSBOT_AUX_MODEL="deepseek-flash",
+            CSBOT_FALLBACK_PROVIDER="deepseek-official",
+            CSBOT_FALLBACK_MODEL="deepseek-flash",
+        )
+        llm = self.plugin(profile, "llm-deepseek")
+        self.assertEqual(
+            [model["inputModalities"] for model in llm["config"]["models"]],
+            [["text"]],
+        )
 
     def test_without_arming_nothing_changes(self):
         profile = self.profile()
@@ -686,6 +700,34 @@ class BridgeStaticTest(unittest.TestCase):
     def test_no_hardcoded_secret_material(self):
         self.assertNotRegex(self.source, r"sk-[A-Za-z0-9]{16,}")
         self.assertNotIn("Bearer ", self.source)
+
+    def test_fallback_keeps_read_image_and_only_blocks_openai_generation(self):
+        for name in ("bridge.mjs", "daemon-bridge.mjs"):
+            source = (BRIDGE.parent / name).read_text(encoding="utf-8")
+            with self.subTest(bridge=name):
+                self.assertIn("当前已临时降级到国内直连的多模态模型", source)
+                self.assertIn("仍支持看图（read_image）", source)
+                self.assertIn("仅禁用 OpenAI 生图/改图（generate_image）", source)
+                self.assertNotIn("纯文本", source)
+                self.assertNotIn("无法查看原图", source)
+                self.assertNotIn("allow.delete('read_image')", source)
+                self.assertNotIn("read_image') return", source)
+
+    def test_runner_fallback_prompt_matches_bridge_wording(self):
+        runner = (REPO / "ai_runtime/runner.py").read_text(encoding="utf-8")
+        for phrase in (
+            "当前已临时降级到国内直连的多模态模型",
+            "仍支持看图（read_image）、图表（execute_python）、HTML 渲染（render_html_image）与 send_image",
+            "仅禁用 OpenAI 生图/改图（generate_image）",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, runner)
+        # The circuit-open fast path must keep the caller's vision flag instead
+        # of forcing the fallback route to text-only.
+        self.assertNotRegex(
+            runner,
+            r'effective_model=fallback_route\["model"\]\s*\n\s*vision=False',
+        )
 
 
 class BillingAlignmentTest(unittest.TestCase):

@@ -202,6 +202,11 @@ export function resolveDaemonConfig(env = process.env) {
 
   const webFlag = get(env, 'CSBOT_WEB_ENABLED');
   const webEnabled = webFlag === '1' || (webFlag !== '0' && Boolean(searchKey));
+  // deepseek-flash is natively multimodal, so the resident DeepSeek routes
+  // declare image input by default; an explicit CSBOT_VISION/CS_AI_VISION "0"
+  // keeps operators able to force the catalog back to text-only.
+  const visionFlag = get(env, 'CSBOT_VISION') || get(env, 'CS_AI_VISION');
+  const vision = visionFlag === '' ? true : visionFlag === '1';
   // Web fetch proxy is a separate loopback knob in the backend (`CS_AI_FETCH_PROXY_URL`).
   const rawFetchProxy = get(env, 'CSBOT_DIRECT_EGRESS') === '1'
     ? ''
@@ -228,6 +233,7 @@ export function resolveDaemonConfig(env = process.env) {
     fallbackModel: fallback?.model || get(env, 'CSBOT_FALLBACK_MODEL'),
     fallbackApiKey: fallback?.apiKey || '',
     fallbackBaseUrl: fallback?.baseUrl || '',
+    vision,
     webEnabled,
     browserFetchEnabled: webEnabled && get(env, 'CSBOT_BROWSER_FETCH_ENABLED') !== '0' && get(env, 'CS_AI_BROWSER_FETCH_ENABLE') !== '0',
     searchUrl: webEnabled ? (rawSearchUrl || DEFAULT_SEARCH_URL) : '',
@@ -316,6 +322,7 @@ function main() {
     id, contextWindow: window, maxTokens: 8192, inputModalities: modalities,
   });
 
+  const deepseekModalities = config.vision ? ['text', 'image'] : ['text'];
   const deepseekModels = [];
   for (const [id, window] of [
     [model, contextWindow],
@@ -323,7 +330,7 @@ function main() {
     [config.auxModel, auxContextWindow],
   ]) {
     if (!id || deepseekModels.some(row => row.id === id)) continue;
-    deepseekModels.push(modelRow(id, window, ['text']));
+    deepseekModels.push(modelRow(id, window, deepseekModalities));
   }
 
   // Every dangerous or unnecessary host row is named explicitly. Rows absent from
@@ -376,7 +383,7 @@ function main() {
         maxTokens: 8192,
         maxImagesPerRequest: 8,
         imageOffloadCountQuantum: 2,
-        models: deepseekModels.length ? deepseekModels : [modelRow(model, contextWindow, ['text'])],
+        models: deepseekModels.length ? deepseekModels : [modelRow(model, contextWindow, deepseekModalities)],
       },
     },
     {

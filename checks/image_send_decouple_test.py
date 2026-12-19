@@ -341,7 +341,7 @@ class RunnerRpcTest(unittest.IsolatedAsyncioTestCase):
                 for index in range(count)]
 
     async def drive(self, *, on_images, read_paths=(), endpoint=None, enable_image_gen=None,
-                    enable_image_send=None, fallback=False, dispatch=None):
+                    enable_image_send=None, fallback=False, dispatch=None, vision=False):
         captured: dict = {}
         others: list = []
 
@@ -378,7 +378,7 @@ class RunnerRpcTest(unittest.IsolatedAsyncioTestCase):
                 endpoint=endpoint or "https://api.openai.com/v1",
                 api_key="sk-fixture", dispatch=fake_dispatch, read_paths=read_paths,
                 remember=False, state_root=self.state_root, on_images=on_images,
-                enable_image_gen=enable_image_gen, enable_image_send=enable_image_send,
+                vision=vision, enable_image_gen=enable_image_gen, enable_image_send=enable_image_send,
                 circuit_breaker=_OpenBreaker() if fallback else None,
             )
             result = None
@@ -525,16 +525,19 @@ class RunnerRpcTest(unittest.IsolatedAsyncioTestCase):
         sources = self.make_images(1)
         images = _RecordingImages()
         captured, result = await self.drive(
-            on_images=images, read_paths=sources, fallback=True,
+            on_images=images, read_paths=sources, fallback=True, vision=True,
             dispatch={"id": "f", "method": "send_image",
                       "images": [{"path": str(sources[0]), "caption": "脚本图"}]})
         self.assertTrue(result["result"]["ok"])
         self.assertEqual(result["result"]["count"], 1)
         self.assertTrue(captured["image_send_enabled"])
         self.assertFalse(captured["image_gen_enabled"])
-        self.assertIn("统计图表（execute_python）与历史群图仍可调用 send_image 发送",
-                      captured["system_prompt"])
-        self.assertIn("仅禁用 generate_image 与 read_image", captured["system_prompt"])
+        self.assertTrue(captured["vision"])
+        self.assertIn("当前已临时降级到国内直连的多模态模型", captured["system_prompt"])
+        self.assertIn("仍支持看图（read_image）", captured["system_prompt"])
+        self.assertIn("仅禁用 OpenAI 生图/改图（generate_image）", captured["system_prompt"])
+        self.assertNotIn("read_image 与", captured["system_prompt"])
+        self.assertNotIn("或 read_image", captured["system_prompt"])
 
 
 # --------------------------------------------------- forward GIF frame keeping

@@ -176,7 +176,7 @@ export function apply(ctx) {
       if(memoryExec&&!req.memoryOnly){const foundation=await foundationalContext(memoryExec,req.text+' '+runtimeSupplement);assembly.contexts.push({name:'csbot-layered-memory',text:foundation});}
       if(fallbackActive&&fallbackEnabled&&!req.memoryOnly)assembly.contexts.push({
         name:'csbot-fallback-status',
-        text:`本轮 OpenAI 主通道已临时故障，当前已切换到国内直连的纯文本模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；本轮没有生图/改图能力，也没有看过本轮之前对话中的原图，不要假装看过或已经生成图片。机器人数据截图可改用 csdata.image(id) 读取文本 metadata，统计图表仍可用 execute_python + matplotlib；统计图表（execute_python）与历史群图仍可调用 send_image 发送，render_html_image 渲染 HTML 长图与 send_image 仍可用，仅禁用 generate_image 与 read_image。本轮不要调用 generate_image 或 read_image。`,
+        text:`本轮 OpenAI 主通道已临时故障，当前已临时降级到国内直连的多模态模型 ${fallbackModel}。请如实说明模型已降级，不要自称原模型；仍支持看图（read_image）、图表（execute_python）、HTML 渲染（render_html_image）与 send_image，仅禁用 OpenAI 生图/改图（generate_image）。本轮不要调用 generate_image。`,
       });
       return next();
     },{global:true});
@@ -289,10 +289,10 @@ export function apply(ctx) {
     // JS-rendering fallback is enabled by the backend, never by a stray shell.
     if(process.env.CSBOT_WEB_ENABLED==='1' && process.env.CSBOT_BROWSER_FETCH_ENABLED!=='0')allow.add('web_fetch_browser');
     if(process.env.CSBOT_IMAGE_GEN_ENABLED==='1' && !fallbackActive)allow.add('generate_image');
-    // Sending is a text-model capability and survives the deepseek-flash
-    // fallback; only getting a *new* picture is disabled there.
+    // Sending is a language-model capability and survives the deepseek-flash
+    // fallback; only getting a *new* picture through OpenAI is disabled there.
     if(process.env.CSBOT_IMAGE_SEND_ENABLED==='1')allow.add('send_image');
-    // HTML rendering is a text-model capability that survives the fallback; it
+    // HTML rendering is a language-model capability that survives the fallback; it
     // is never part of offline memory maintenance.
     if(process.env.CSBOT_HTML_RENDER_ENABLED!=='0' && !req.memoryOnly)allow.add('render_html_image');
     // Asynchronous maintainer reports stay available on every managed turn;
@@ -301,17 +301,14 @@ export function apply(ctx) {
     // CS2 item market queries use the host-signed CSQAQ API; never expose a
     // token to the model. Offline memory maintenance stays network-free.
     if(!req.memoryOnly) allow.add('csqaq_api');
-    // Text-only degradation: the host already refuses read_image for a turn
-    // launched straight into fallback, and mid-turn steps are caught by the
-    // runtime guard below because their schema was frozen before the switch.
-    if(fallbackActive)allow.delete('read_image');
+    // Multimodal degradation: read_image stays available on deepseek-flash;
+    // only the OpenAI-backed generate_image tool is unavailable.
     let toolCount = 0, searchCount=0, webCount=0, imageGenCount=0, imageSendCount=0, htmlRenderCount=0, issueReportCount=0;
     ctx.tools.guard(exec => {
       // Capability downgrade wins over the generic allowlist message so the
       // model gets an actionable, honest reason instead of silently looping.
       if (fallbackActive) {
-        if (exec.name === 'generate_image') return 'OpenAI 主通道本轮已临时故障，当前已切换到纯文本的 deepseek-flash 兜底模式，无法生成或修改图片。请如实告知用户这一限制，不要重复调用该工具。';
-        if (exec.name === 'read_image') return 'OpenAI 主通道本轮已临时故障，当前已切换到纯文本的 deepseek-flash 兜底模式，无法查看原图。若这是机器人数据截图，可改用 csdata.image(id) 读取文本 metadata；若确需看原图，请如实告知用户这一限制，不要重复调用该工具。';
+        if (exec.name === 'generate_image') return `OpenAI 主通道本轮已临时故障，当前已临时降级到国内直连的多模态模型 ${fallbackModel}，仅禁用 OpenAI 生图/改图（generate_image），无法生成或修改图片。请如实告知用户这一限制，不要重复调用该工具。`;
       }
       if (!allow.has(exec.name)) return 'This tool is not enabled in CSBot.';
       if (exec.name === 'send_image') {
