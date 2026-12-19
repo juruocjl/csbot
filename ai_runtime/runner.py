@@ -36,6 +36,7 @@ from .issue_report import (
     validate_issue_report_request,
 )
 from .image_send import MAX_SEND_IMAGES_PER_TURN, prepare_send_images
+from .csqaq import csqaq_api_call
 from .openai_support import (
     DEFAULT_IMAGE_MODEL,
     OpenAICircuitBreaker,
@@ -652,14 +653,14 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
 
     if read_only_memory and memory_scope_workspace:
         # The birthday turn runs with the group workspace as its session cwd, so
-        # DATA.md/SOURCE.md must be readable there. Only fill gaps: an existing
-        # main-group SOURCE.md is never overwritten, and the next normal group
-        # turn rebuilds its own snapshot as usual.
+        # DATA.md/CSQAQ.md/SOURCE.md must be readable there. Only fill gaps: an
+        # existing main-group SOURCE.md is never overwritten, and the next normal
+        # group turn rebuilds its own snapshot as usual.
         borrow=Path(memory_scope_workspace)
         borrow.mkdir(parents=True,exist_ok=True)
         os.chmod(borrow,0o700)
-        for name in ("DATA.md","SOURCE.md"):
-            source=(RUNTIME/"DATA.md") if name=="DATA.md" else (workspace/name)
+        for name in ("DATA.md","CSQAQ.md","SOURCE.md"):
+            source=(RUNTIME/name) if name in ("DATA.md","CSQAQ.md") else (workspace/name)
             target=borrow/name
             if source.is_file() and not target.exists():
                 shutil.copyfile(source,target)
@@ -668,7 +669,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
         # Keep this turn's own freshly written docs explicitly authorized too;
         # `read("SOURCE.md")` resolves against the session cwd, but an absolute
         # path to the turn's snapshot must still pass the guard.
-        for name in ("DATA.md","SOURCE.md"):
+        for name in ("DATA.md","CSQAQ.md","SOURCE.md"):
             own=workspace/name
             if own.is_file():
                 paths.add(str(own))
@@ -912,7 +913,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 for stale in files_dir.iterdir():
                     if stale.is_file() and not stale.is_symlink():
                         stale.unlink(missing_ok=True)
-            for filename in ("DATA.md",):
+            for filename in ("DATA.md","CSQAQ.md"):
                 source=RUNTIME/filename
                 if source.is_file(): shutil.copyfile(source,workspace/filename)
             # Explicit UTF-8: DSH's read tool rejects non-UTF-8 text, and the
@@ -1108,6 +1109,17 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                             if value.get('deliver_images'):
                                 value['note']=('csdata.artifact 仅导出本地文件，不会自动发送；'
                                                '请调用 send_image 传入 artifacts 中的路径发送给用户。')
+                        elif event['method']=='csqaq_api':
+                            if memory_only:
+                                raise ValueError('CSQAQ API 在离线记忆维护轮次不可用')
+                            # The RPC envelope already uses `method` for the
+                            # bridge verb; the tool's HTTP verb travels as
+                            # `apiMethod` to avoid that name collision.
+                            value=await csqaq_api_call(
+                                method=event.get('apiMethod','GET'),
+                                path=event.get('path',''),
+                                params=event.get('params'),
+                                body=event.get('body'))
                         elif event['method']=='generate_image':
                             if fallback_state["event"] is not None or fallback_state["active"]:
                                 # A step retried on deepseek-flash may still hold

@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from .queries import compile_query, template, catalog
+from .csqaq import csqaq_api_call
 
 MAX_BYTES = 256 * 1024
 QUERY_SLOTS = asyncio.Semaphore(2)
@@ -126,6 +127,16 @@ class DataBroker:
             db.close()
 
     async def call(self, name: str, params=None):
+        if name == "csqaq_api":
+            values = params or {}
+            if not isinstance(values, dict):
+                raise ValueError("csqaq_api expects keyword parameters")
+            return await csqaq_api_call(
+                method=values.get("method", "GET"),
+                path=values.get("path", ""),
+                params=values.get("params"),
+                body=values.get("body"),
+            )
         source,sql,values = template(name, params or {})
         return await self.query(sql,values,source)
 

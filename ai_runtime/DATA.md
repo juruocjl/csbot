@@ -6,6 +6,8 @@
 
 通过 `execute_python` 运行脚本。容器无网络，无数据库或模型凭据；每次是新的 Python 进程。标准库、numpy、matplotlib、Pillow、pypdf、openpyxl、python-docx 和 `csdata` 可用。单次 45 秒、192 MiB 内存、32 个进程、32 次数据调用；工作目录 32 MiB，临时目录 16 MiB，`/files` 是本轮群文件只读目录。不要尝试安装包或访问宿主机。
 
+CS2 饰品外部行情（实时价格、走势/K线、大盘指数、涨跌榜、成交/存世量/租赁）先读本轮 `CSQAQ.md` 查接口，再用 `csqaq_api`（沙盒内 `csdata.call("csqaq_api", ...)`）查询。系统自动注入 ApiToken、统一 1 QPS 节流并处理 429/IP 重绑，不要传 key 或完整 URL；只传 `/api/...` 相对路径，合并查询并克制请求次数。响应有体积上限，`truncated: true` 时缩小查询范围或在 `execute_python` 中分批过滤。
+
 ```python
 import csdata, json
 print(csdata.catalog())  # 可用表、模板、参数默认值与精确 SQL

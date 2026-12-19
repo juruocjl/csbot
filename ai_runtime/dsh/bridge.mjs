@@ -298,6 +298,9 @@ export function apply(ctx) {
     // Asynchronous maintainer reports stay available on every managed turn;
     // the host answers "channel not configured" as a normal tool result.
     allow.add('report_issue');
+    // CS2 item market queries use the host-signed CSQAQ API; never expose a
+    // token to the model. Offline memory maintenance stays network-free.
+    if(!req.memoryOnly) allow.add('csqaq_api');
     // Text-only degradation: the host already refuses read_image for a turn
     // launched straight into fallback, and mid-turn steps are caught by the
     // runtime guard below because their schema was frozen before the switch.
@@ -408,6 +411,26 @@ export function apply(ctx) {
           const resolved=safeRealpath(path);
           if(resolved)allowedImages.add(resolved);
         }
+        return reply.result;
+      },
+    });
+    if(allow.has('csqaq_api')) ctx.tools.register({
+      name:'csqaq_api',
+      description:'Query CSQAQ public CS2 item market data (search, multi-platform prices, charts, market index, rankings, supply, rental, volume). Read CSQAQ.md first when unsure about an endpoint or parameter. ApiToken injection, IP binding, 1 QPS throttling, 429 retry and response redaction are handled by the host — never pass a key. Use only relative `/api/...` paths; large responses return truncated:true, so narrow the query or process/filter data in execute_python.',
+      parameters:{type:'object',properties:{
+        method:{type:'string',enum:['GET','POST'],description:'HTTP method; defaults to GET.'},
+        path:{type:'string',description:'Relative API path beginning with /api/, e.g. /api/v1/info/good. Never a full URL.'},
+        params:{type:'object',description:'Optional query-string parameters.'},
+        body:{type:'object',description:'Optional JSON request body for POST.'},
+      },required:['path'],additionalProperties:false},
+      output:{schema:{type:'object'},render:(_,value)=>[{type:'text',text:JSON.stringify(value)}]},
+      async execute(args) {
+        const reply = await rpc('csqaq_api', {
+          apiMethod: args.method ?? 'GET',
+          path: args.path,
+          ...(args.params === undefined ? {} : {params: args.params}),
+          ...(args.body === undefined ? {} : {body: args.body}),
+        });
         return reply.result;
       },
     });

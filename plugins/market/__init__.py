@@ -55,6 +55,9 @@ CSQAQ_429_BACKOFF = 1.2
 CSQAQ_429_MAX_RETRIES = 1
 # 自动重绑最短冷却：上游连续报“IP不符”或并发请求时不反复刷 bind_local_ip。
 CSQAQ_REBIND_COOLDOWN = 30.0
+# AI 通用查询工具的请求边界：流式读取后按字节截断，避免超大 JSON 撑爆上下文。
+CSQAQ_API_TIMEOUT = 8.0
+CSQAQ_API_MAX_RESPONSE_BYTES = 256 * 1024
 # 仅记录“自动重绑”的最近一次时间；启动阶段的强制绑定不占用冷却。
 _last_auto_bind_at: float | None = None
 _bind_lock = asyncio.Lock()
@@ -72,6 +75,79 @@ def _is_csqaq_ip_mismatch(payload: object) -> bool:
     if not compact:
         return False
     return "ip不符" in compact or ("ip" in compact and ("绑定" in msg or "不符" in msg))
+
+
+def _csqaq_redact_text(value: object) -> str:
+    """去掉文本中的 ApiToken 明文；只替换当前配置值，不改写正常业务字段。"""
+    text = str(value)
+    try:
+        token = str(config.csqaq_api or "")
+    except Exception:
+        token = ""
+    if token:
+        text = text.replace(token, "[REDACTED]")
+    return text
+
+
+def _csqaq_redact(value):
+    """递归脱敏响应，保证工具返回值、异常文案和日志都不回显 ApiToken。"""
+    if isinstance(value, str):
+        return _csqaq_redact_text(value)
+    if isinstance(value, dict):
+        return {
+            _csqaq_redact_text(key): _csqaq_redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_csqaq_redact(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_csqaq_redact(item) for item in value)
+    return value
+
+
+def _validate_csqaq_api_path(path: object) -> str:
+    """只允许 api.csqaq.com 下的 /api/ 相对路径，挡住串站和请求行注入。"""
+    if not isinstance(path, str) or not path.startswith("/api/"):
+        raise ValueError("path 必须是以 /api/ 开头的相对路径，例如 /api/v1/info/good")
+    if ".." in path or "://" in path or "@" in path:
+        raise ValueError("path 不能包含 ..、:// 或 @")
+    lowered = path.lower()
+    if (
+        any(ord(char) < 32 or ord(char) == 127 for char in path)
+        or "%0d" in lowered
+        or "%0a" in lowered
+    ):
+        raise ValueError("path 不能包含控制字符或 CR/LF")
+    return path
+
+
+def _normalize_csqaq_api_method(method: object) -> str:
+    value = str(method or "GET").strip().upper()
+    if value not in {"GET", "POST"}:
+        raise ValueError("method 只支持 GET 或 POST")
+    return value
+
+
+async def _read_csqaq_text(response, limit: int) -> tuple[str, bool]:
+    """流式读取响应，最多保留 ``limit`` 字节；超出时停止并标记截断。"""
+    chunks: list[bytes] = []
+    size = 0
+    truncated = False
+    async for chunk in response.content.iter_chunked(16384):
+        if not chunk:
+            continue
+        room = limit - size
+        if room <= 0:
+            truncated = True
+            break
+        if len(chunk) > room:
+            chunks.append(chunk[:room])
+            size += room
+            truncated = True
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace"), truncated
 
 
 async def _throttle_csqaq() -> None:
@@ -117,13 +193,30 @@ def _decode_csqaq_body(status: int, raw: str) -> tuple[dict, bool]:
     return {"code": status, "msg": f"HTTP {status} 空响应"}, False
 
 
-async def _csqaq_send_once(method: str, url: str, **kwargs) -> tuple[int, dict, bool]:
+async def _csqaq_send_once(
+    method: str, url: str, *, max_response_bytes: int | None = None, **kwargs
+) -> tuple[int, dict, bool]:
     """单次调用 api.csqaq.com（已节流），返回 (HTTP 状态码, 载荷, 是否合法 JSON)。"""
     await _throttle_csqaq()
     async with get_session().request(method, url, headers=headers, **kwargs) as res:
         status = res.status
-        raw = await res.text()
-    payload, parsed = _decode_csqaq_body(status, raw)
+        if max_response_bytes is None:
+            raw = await res.text()
+            truncated = False
+        else:
+            raw, truncated = await _read_csqaq_text(res, max_response_bytes)
+    # 上游异常文案可能回显请求头；在解析/日志/返回之前先做一次文本脱敏。
+    payload, parsed = _decode_csqaq_body(status, _csqaq_redact_text(raw))
+    payload = _csqaq_redact(payload)
+    if truncated:
+        payload = dict(payload)
+        payload["truncated"] = True
+        if not parsed:
+            payload["msg"] = (
+                f"CSQAQ 响应超过 {max_response_bytes} 字节上限，已截断；"
+                "请缩小查询范围，或改用 execute_python 分批/过滤后处理。"
+            )
+            payload["code"] = status
     return status, payload, parsed
 
 
@@ -179,7 +272,10 @@ async def bind_csqaq_local_ip(*, force: bool = True) -> bool:
                 "POST", CSQAQ_BIND_LOCAL_IP_URL, timeout=10
             )
         except Exception as exc:  # 网络异常只记日志，不冒泡打断业务
-            logger.error(f"Bind csqaq api fail via shared session: {exc}")
+            logger.error(
+                f"Bind csqaq api fail via shared session: "
+                f"{_csqaq_redact_text(str(exc))}"
+            )
             return False
     if isinstance(data, dict) and data.get("code") == 200:
         logger.info("Bind csqaq api success via shared aiohttp session")
@@ -209,6 +305,67 @@ async def _csqaq_request(method: str, url: str, **kwargs) -> dict:
     if payload.get("code") != 200:
         logger.error(
             f"csqaq 请求失败 {method} {url}: code={payload.get('code')} msg={payload.get('msg')}"
+        )
+    return payload
+
+
+async def csqaq_api_call(
+    method: str = "GET",
+    path: str = "",
+    params: dict | None = None,
+    body: dict | None = None,
+) -> dict:
+    """供 AI 运行时复用的通用 CSQAQ 透明代签调用。
+
+    - 复用本模块的 ``config.csqaq_api``、全局 1 QPS 节流锁、429 退避重试、
+      同出口 IP 自动重绑，因此 AI 查询与 market 定时任务不会各刷一套限流；
+    - 只校验相对路径 / 方法 / 参数类型，不维护接口白名单；
+    - 返回任何内容前都会脱敏，异常也只给出不含密钥的通用错误。
+    """
+    method = _normalize_csqaq_api_method(method)
+    path = _validate_csqaq_api_path(path)
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("params 必须是 JSON 对象（dict）")
+    if body is not None and not isinstance(body, dict):
+        raise ValueError("body 必须是 JSON 对象（dict）")
+    kwargs: dict = {
+        "timeout": CSQAQ_API_TIMEOUT,
+        "max_response_bytes": CSQAQ_API_MAX_RESPONSE_BYTES,
+    }
+    if params:
+        kwargs["params"] = params
+    if body is not None:
+        try:
+            kwargs["data"] = json.dumps(body, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("body 必须能序列化为 JSON 对象") from None
+    try:
+        payload = await _csqaq_request(method, CSQAQ_API_BASE + path, **kwargs)
+    except Exception as exc:
+        logger.warning(
+            "csqaq_api 请求异常 %s %s: %s",
+            method, _csqaq_redact_text(path), type(exc).__name__,
+        )
+        payload = {
+            "ok": False,
+            "code": None,
+            "msg": "CSQAQ 请求失败（网络或上游异常），请稍后重试。",
+            "data": None,
+            "error": type(exc).__name__,
+        }
+    if not isinstance(payload, dict):
+        payload = {
+            "ok": False,
+            "code": None,
+            "msg": "CSQAQ 返回了无法识别的内容。",
+            "data": None,
+        }
+    payload = _csqaq_redact(payload)
+    if payload.get("truncated"):
+        payload = dict(payload)
+        payload["hint"] = (
+            "响应超过体积上限，已截断；请缩小查询范围，"
+            "或用 execute_python 分批/过滤后再画图。"
         )
     return payload
 
