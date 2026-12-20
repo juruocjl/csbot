@@ -299,6 +299,62 @@ class AlertTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertFalse(path.with_suffix(".tmp").exists())
 
+    def test_matrix_egress_retries_once_without_real_sleep(self):
+        valid = json.dumps({"versions": ["r0.0.1", "v1.11"]}).encode("utf-8")
+        opener = Mock()
+        pauses = []
+        self.assertEqual(health.MATRIX_EGRESS_RETRY_DELAY, 1.0)
+        self.assertGreater(health.MATRIX_EGRESS_TIMEOUT, 8)
+        with patch.object(health, "build_opener", return_value=opener):
+            # First attempt hits a transient time-out, second attempt succeeds.
+            opener.open.side_effect = [
+                TimeoutError("transient proxy blip"),
+                _FakeHttpResponse(valid),
+            ]
+            self.assertTrue(health.matrix_egress_ok(sleep=pauses.append))
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(pauses, [health.MATRIX_EGRESS_RETRY_DELAY])
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], health.MATRIX_EGRESS_TIMEOUT)
+
+            # A malformed first answer is retried too.
+            opener.reset_mock()
+            pauses.clear()
+            opener.open.side_effect = [
+                _FakeHttpResponse(b'{"versions":[]}'),
+                _FakeHttpResponse(valid),
+            ]
+            self.assertTrue(health.matrix_egress_ok(sleep=pauses.append))
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(pauses, [health.MATRIX_EGRESS_RETRY_DELAY])
+
+            # Two failures exhaust the single retry and surface the last exception.
+            opener.reset_mock()
+            pauses.clear()
+            opener.open.side_effect = [TimeoutError("first"), TimeoutError("second")]
+            with self.assertRaises(TimeoutError):
+                health.matrix_egress_ok(sleep=pauses.append)
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(pauses, [health.MATRIX_EGRESS_RETRY_DELAY])
+
+            # Two malformed answers fail the probe after the retry.
+            opener.reset_mock()
+            pauses.clear()
+            opener.open.side_effect = [
+                _FakeHttpResponse(b'{"versions":[]}'),
+                _FakeHttpResponse(b'{"versions":[]}'),
+            ]
+            self.assertFalse(health.matrix_egress_ok(sleep=pauses.append))
+            self.assertEqual(opener.open.call_count, 2)
+            self.assertEqual(pauses, [health.MATRIX_EGRESS_RETRY_DELAY])
+
+            # A healthy first answer needs neither a pause nor a second request.
+            opener.reset_mock()
+            pauses.clear()
+            opener.open.side_effect = [_FakeHttpResponse(valid)]
+            self.assertTrue(health.matrix_egress_ok(sleep=pauses.append))
+            self.assertEqual(opener.open.call_count, 1)
+            self.assertEqual(pauses, [])
+
     def test_matrix_egress_probe_and_critical_alert(self):
         captured_proxy = []
         captured_req = []
@@ -321,11 +377,13 @@ class AlertTests(unittest.TestCase):
 
         self.assertEqual(captured_proxy[-1], {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
         self.assertEqual(captured_req[-1][0].full_url, "https://matrix.org/_matrix/client/versions")
-        self.assertEqual(captured_req[-1][1], 8)
+        self.assertEqual(captured_req[-1][1], health.MATRIX_EGRESS_TIMEOUT)
 
+        opener.reset_mock()
         opener.open.side_effect = lambda req, timeout=8: _FakeHttpResponse(b'{"versions":[]}')
         with patch.object(health, "build_opener", return_value=opener):
-            self.assertFalse(health.matrix_egress_ok())
+            self.assertFalse(health.matrix_egress_ok(sleep=lambda _: None))
+        self.assertEqual(opener.open.call_count, 2)
 
         docker_output = "\n".join(f'"/{c}" true false healthy' for c in health.CONTAINERS)
 
@@ -353,16 +411,33 @@ class AlertTests(unittest.TestCase):
 
         self.assertIn("matrix_egress", issues)
         issue = issues["matrix_egress"]
-        self.assertEqual((issue.level, issue.samples), (health.CRITICAL, 2))
+        self.assertEqual((issue.level, issue.samples), (health.CRITICAL, health.MATRIX_EGRESS_SAMPLES))
+        self.assertEqual(issue.samples, 4)
         self.assertIn("TimeoutError", issue.message)
         self.assertNotIn("secret proxy detail", issue.message)
 
-        # Two consecutive failures wake @csbot
+        # Four consecutive failures (not two) are needed to wake @csbot.
         self.cycle({"matrix_egress": issue}, 10000)
-        self.sender.assert_not_called()
         self.cycle({"matrix_egress": issue}, 10060)
+        self.cycle({"matrix_egress": issue}, 10120)
+        self.sender.assert_not_called()
+        self.cycle({"matrix_egress": issue}, 10180)
         self.assertEqual(self.sender.call_count, 1)
         self.assertTrue(self.sender.call_args.kwargs["wake_supervisor"])
+        self.assertIn("@csbot", self.sender.call_args.args[0])
+
+        # A single healthy sample resets the four-sample confirmation streak.
+        self.state = {"version": health.STATE_VERSION}
+        self.sender.reset_mock()
+        for at in (20000, 20060, 20120):
+            self.cycle({"matrix_egress": issue}, at)
+        self.sender.assert_not_called()
+        self.cycle({}, 20180)
+        for at in (20240, 20300, 20360):
+            self.cycle({"matrix_egress": issue}, at)
+        self.sender.assert_not_called()
+        self.cycle({"matrix_egress": issue}, 20420)
+        self.assertEqual(self.sender.call_count, 1)
         self.assertIn("@csbot", self.sender.call_args.args[0])
 
 

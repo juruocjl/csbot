@@ -41,6 +41,10 @@ DEFAULT_MENTION_LABEL = "@csbot"
 DEFAULT_EGRESS_PROXY = "http://127.0.0.1:7890"
 MATRIX_VERSIONS_URL = "https://matrix.org/_matrix/client/versions"
 OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
+MATRIX_EGRESS_TIMEOUT = 10
+MATRIX_EGRESS_ATTEMPTS = 2
+MATRIX_EGRESS_RETRY_DELAY = 1.0
+MATRIX_EGRESS_SAMPLES = 4
 SERVICES = ("csbot.service", "mihomo.service", "docker.service", "csbot-memory-guard.timer")
 CONTAINERS = ("csbot-database", "csbot-napcat", "steam_monitor", "csbot-homepage", "csbot-nginx")
 EGRESS_WARN_GIB = 18.0
@@ -355,17 +359,34 @@ def napcat_online(root: Path) -> bool:
 def matrix_egress_ok(
     proxy_url: str = DEFAULT_EGRESS_PROXY,
     target_url: str = MATRIX_VERSIONS_URL,
-    timeout: int = 8,
+    timeout: int = MATRIX_EGRESS_TIMEOUT,
+    *,
+    attempts: int = MATRIX_EGRESS_ATTEMPTS,
+    retry_delay: float = MATRIX_EGRESS_RETRY_DELAY,
+    sleep=time.sleep,
 ) -> bool:
-    """Read-only probe of Mihomo HTTP proxy (:7890) -> matrix.org for Tuwunel push health."""
+    """Read-only probe of Mihomo HTTP proxy (:7890) -> matrix.org for Tuwunel push health.
+
+    A single time-out/format blip at night peak must not fail the sample, so the
+    probe tries once more after a short pause. The waiter is injectable so tests
+    never block on the real delay.
+    """
     opener = proxy_opener(proxy_url)
-    result = request_json(
-        opener,
-        target_url,
-        headers={"Accept": "application/json", "User-Agent": "csbot-health-alert/1.0"},
-        timeout=timeout,
-    )
-    return isinstance(result, dict) and isinstance(result.get("versions"), list) and len(result["versions"]) > 0
+    headers = {"Accept": "application/json", "User-Agent": "csbot-health-alert/1.0"}
+    for attempt in range(max(1, attempts)):
+        if attempt:
+            sleep(retry_delay)
+        try:
+            result = request_json(opener, target_url, headers=headers, timeout=timeout)
+        except Exception:
+            if attempt + 1 >= attempts:
+                raise
+            continue
+        if isinstance(result, dict) and isinstance(result.get("versions"), list) and len(result["versions"]) > 0:
+            return True
+        if attempt + 1 >= attempts:
+            return False
+    return False
 
 
 def openai_egress_ok(
@@ -593,12 +614,14 @@ def collect(
             issues["matrix_egress"] = Issue(
                 CRITICAL,
                 f"{label} -> matrix.org 出口不通（{type(exc).__name__}，影响 Tuwunel 推送）",
+                MATRIX_EGRESS_SAMPLES,
             )
             return
         if not ok:
             issues["matrix_egress"] = Issue(
                 CRITICAL,
                 f"{label} -> matrix.org 响应格式异常（影响 Tuwunel 推送）",
+                MATRIX_EGRESS_SAMPLES,
             )
 
     def openai_egress():
