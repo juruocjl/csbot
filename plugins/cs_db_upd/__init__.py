@@ -404,14 +404,28 @@ class DataManager:
         if data["statusCode"] != 0:
             logger.error(f"爬取失败  {mid} {data}")
             raise RuntimeError("爬取失败：" + data.get("errorMessage", "未知错误"))
-        base = data['data']['base']
+        payload_data = data.get("data")
+        base = payload_data.get("base") if isinstance(payload_data, dict) else None
+        players = payload_data.get("players") if isinstance(payload_data, dict) else None
+        missing_base = not isinstance(base, dict)
+        missing_players = not isinstance(players, list) or not players
+        if not isinstance(payload_data, dict) or missing_base or missing_players:
+            # 未结算/取消/异常对局会返回 data.base=null、data.players=null。
+            # 跳过本次写入但返回 0，避免中断同玩家其余场次更新；上游补齐后下次仍可抓取。
+            logger.warning(
+                f"_update_match 对局详情为空或不完整，跳过 mid={mid} "
+                f"data_type={type(payload_data).__name__} "
+                f"missing_base={missing_base} missing_players={missing_players} "
+                f"players_count={len(players) if isinstance(players, list) else 0}"
+            )
+            return 0
         count = {}
-        for player in data['data']['players']:
+        for player in players:
             if player['teamId'] not in count:
                 count[player['teamId']] = 0
             count[player['teamId']] += 1
             
-        for player in data['data']['players']:
+        for player in players:
             match_entry = MatchStatsPW(
                 # --- 核心主键 ---
                 mid=mid,
@@ -534,8 +548,21 @@ class DataManager:
             logger.error(f"爬取失败 {mid} {data}")
             raise RuntimeError("爬取失败：" + data.get("errorMessage", "未知错误"))
 
-        base = data['data']['base']
-        players = data['data']['players']
+        payload_data = data.get("data")
+        base = payload_data.get("base") if isinstance(payload_data, dict) else None
+        players = payload_data.get("players") if isinstance(payload_data, dict) else None
+        missing_base = not isinstance(base, dict)
+        missing_players = not isinstance(players, list) or not players
+        if not isinstance(payload_data, dict) or missing_base or missing_players:
+            # 不写入半成品行，也不推进 extra_info 的 nextUpdateTime/fetchCount：
+            # 此时 fetched 仍为 False，下一轮 update_stats 会继续尝试抓取，不会被指数退避卡住。
+            logger.warning(
+                f"_update_matchgp 对局详情为空或不完整，跳过 mid={mid} "
+                f"data_type={type(payload_data).__name__} "
+                f"missing_base={missing_base} missing_players={missing_players} "
+                f"players_count={len(players) if isinstance(players, list) else 0}"
+            )
+            return 0
         for player in players:
             def as_int(value, default: int = 0) -> int:
                 return int(value) if value is not None else default
@@ -882,7 +909,15 @@ class DataManager:
             steamid, data, seasons, header, session,
         )
 
-        avatar_url = (data["data"].get("avatar") or "").strip()
+        payload_data = data.get("data")
+        if not isinstance(payload_data, dict):
+            logger.warning(
+                f"detailStats 返回的 data 为空或类型异常，跳过资料更新 steamid={steamid} "
+                f"data_type={type(payload_data).__name__}"
+            )
+            return seasons if switched else None
+
+        avatar_url = (payload_data.get("avatar") or "").strip()
         avatar_changed = result_info.avatarlink != avatar_url
         if avatar_url:
             # 链接变化要换图；链接没变但本地缓存缺失（迁移/历史失败残留）同样要补下载。
@@ -891,20 +926,25 @@ class DataManager:
                     result_info.avatarlink = avatar_url
         else:
             result_info.avatarlink = ""
-        result_info.name = data["data"]["name"]
-
-        result_info.name = data["data"]["name"]
+        result_info.name = payload_data["name"]
         result_info.updateTime = int(time.time())
-        result_info.ladderScore = json.dumps(data["data"]["ladderScoreList"])
+        result_info.ladderScore = json.dumps(payload_data["ladderScoreList"])
 
         await session.merge(result_info)
-        await self._insert_detail_info(data["data"], session)
+        await self._insert_detail_info(payload_data, session)
         await asyncio.sleep(0.2)
         result_detail: SteamDetailInfo | None = await session.get(SteamDetailInfo, (steamid, seasons.previous))
         if result_detail == None:
             previous_data = await self._request_detail_stats(steamid, seasons.previous, header)
-            await self._insert_detail_info(previous_data["data"], session)
-            await asyncio.sleep(0.2)
+            previous_payload = previous_data.get("data")
+            if not isinstance(previous_payload, dict):
+                logger.warning(
+                    f"detailStats 上赛季 data 为空或类型异常，跳过资料更新 steamid={steamid} "
+                    f"season={seasons.previous} data_type={type(previous_payload).__name__}"
+                )
+            else:
+                await self._insert_detail_info(previous_payload, session)
+                await asyncio.sleep(0.2)
         return seasons if switched else None
 
     async def probe_active_season(
@@ -1071,6 +1111,13 @@ class DataManager:
             async def _work(session: AsyncSession) -> None:
                 nonlocal newLastTime
                 nonlocal addMatchesList
+                retry_before: int | None = None
+
+                def apply_retry_bound() -> None:
+                    nonlocal newLastTime
+                    if retry_before is not None:
+                        newLastTime = min(newLastTime, retry_before - 1)
+
                 for SeasonID in [seasons.current, seasons.previous]:
                     logger.info(f"update_stats stage=match_list season={SeasonID} steamid={steamid}")
                     page = 1
@@ -1095,16 +1142,36 @@ class DataManager:
                             logger.error(f"爬取失败 {steamid} {SeasonID} {page} {ddata}")
                             raise RuntimeError(ddata["errorMessage"])
                         await asyncio.sleep(0.2)
-                        for match in ddata['data']['matchList']:
-                            newLastTime = max(newLastTime, match["timeStamp"])
+                        payload_data = ddata.get("data")
+                        match_list = payload_data.get("matchList") if isinstance(payload_data, dict) else None
+                        if not isinstance(match_list, list):
+                            logger.warning(
+                                f"match/list 返回 data 为空或类型异常，停止本页分页 steamid={steamid} "
+                                f"season={SeasonID} page={page} data_type={type(payload_data).__name__}"
+                            )
+                            break
+                        for match in match_list:
                             if match["timeStamp"] > LastTime:
                                 if await self._update_match(match["matchId"], match["timeStamp"],SeasonID, session):
                                     addMatchesList.append(match["matchId"])
+                                    newLastTime = max(newLastTime, match["timeStamp"])
+                                else:
+                                    # update_match 返回 0：已入库则推进 lasttime；空详情未落库则保留重试边界。
+                                    stmt = select(func.count()).select_from(MatchStatsPW).where(
+                                        MatchStatsPW.mid == match["matchId"],
+                                    )
+                                    already_saved = (await session.execute(stmt)).scalar()
+                                    if already_saved:
+                                        newLastTime = max(newLastTime, match["timeStamp"])
+                                    elif retry_before is None or match["timeStamp"] < retry_before:
+                                        retry_before = match["timeStamp"]
                             else:
+                                apply_retry_bound()
                                 return
-                        if len(ddata['data']['matchList']) == 0:
+                        if len(match_list) == 0:
                             break
                         page += 1
+                apply_retry_bound()
             async def _work_gp(session: AsyncSession) -> None:
                 nonlocal addMatchesGPList
                 logger.info(f"update_stats stage=match_list_gp steamid={steamid}")
@@ -1126,8 +1193,22 @@ class DataManager:
                     logger.error(f"gp爬取失败 {steamid} {ddata}")
                     raise RuntimeError(ddata["errorMessage"])
                 await asyncio.sleep(0.2)
-                if ddata['data']['dataPublic']:
-                    for match in ddata['data']['matchList']:
+                payload_data = ddata.get("data")
+                if not isinstance(payload_data, dict):
+                    logger.warning(
+                        f"gp match/list 返回 data 为空或类型异常，跳过 steamid={steamid} "
+                        f"data_type={type(payload_data).__name__}"
+                    )
+                    return
+                if payload_data.get("dataPublic"):
+                    match_list = payload_data.get("matchList")
+                    if not isinstance(match_list, list):
+                        logger.warning(
+                            f"gp match/list 返回 matchList 为空或类型异常，跳过 steamid={steamid} "
+                            f"match_list_type={type(match_list).__name__}"
+                        )
+                        return
+                    for match in match_list:
                         if await self._update_matchgp(match["matchId"], match["timeStamp"], session):
                             addMatchesGPList.append(match["matchId"])
         
