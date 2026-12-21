@@ -1117,7 +1117,8 @@ async def ai_called_function(bot: Bot, event: GroupMessageEvent):
 async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_id: str | None,
                       *, channel: str | None = None, conversation: str = "default",
                       enable_image_gen: bool | None = None, usage_scene: str = "",
-                      share_group_memory_readonly: bool | None = None) -> str:
+                      share_group_memory_readonly: bool | None = None,
+                      scope_override: str | None = None, extra_context: str = "") -> str:
     from ai_runtime.service import ask
     channel = channel or ("qq" if uid else "report")
     chat_id = chat_id or str(uuid.uuid4())
@@ -1141,7 +1142,7 @@ async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_i
     from ai_runtime.usage import record_usage_for_run
     gid = group_id_from_sid(sid)
     async def guard(output):
-        if channel == "web": return output
+        if channel in {"web", "memory"}: return output
         if config.cs_ai_output_guard_enabled:
             try:
                 async with _open_guard_client(model_name) as (client, route):
@@ -1168,7 +1169,9 @@ async def ai_ask_main(uid: str, sid: str, persona: str | None, text: str, chat_i
         aux_model=config.cs_ai_aux_model,enable_image_gen=enable_image_gen,
         usage_scene=usage_scene,
         share_group_memory_readonly=share_group_memory_readonly,
-        base_persona=base_persona)
+        base_persona=base_persona,
+        scope_override=scope_override,
+        extra_context=extra_context)
 
 
 # 防风控：QQ 群内不再附带任何网站文本外链（含 ai-chat 会话链接）。

@@ -73,20 +73,6 @@
         "name": "@deepseek-ai/dsh-compaction-basic"
       },
       {
-        "config": {
-          "autoDream": false,
-          "autoInject": false,
-          "autoSummarize": "$REMEMBER",
-          "entityExtractionEnabled": false,
-          "externalApiEnabled": false,
-          "lightMode": true,
-          "memoryDir": "$CSBOT_MEMORY_DIR",
-          "strictScope": true
-        },
-        "id": "mneme",
-        "name": "@modusensus/dsh-mneme"
-      },
-      {
         "config": {},
         "id": "csbot-bridge",
         "name": "$CSBOT_BRIDGE"

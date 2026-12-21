@@ -6,7 +6,6 @@
     "node": ">=22.12"
   },
   "dependencies": {
-    "@deepseek-ai/dsh": "0.1.5-rc.3",
-    "@modusensus/dsh-mneme": "0.8.8"
+    "@deepseek-ai/dsh": "0.1.5-rc.3"
   }
 }

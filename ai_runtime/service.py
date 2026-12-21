@@ -34,6 +34,8 @@ def session_title(channel,gid,uid):
     """Readable DSH WebUI sidebar label for this conversation's workspace."""
     if channel=="qq":
         return f"QQ群 {gid}"
+    if channel=="memory":
+        return f"记忆学习 {gid}"
     if channel=="birthday":
         return f"生日祝福 {gid}"
     if channel=="report":
@@ -76,9 +78,14 @@ def recent_scope_image_paths(store, scope, leases, *, cache=None, limit=8):
     return paths
 
 
-def register(chat_id,gid,uid,prompt,channel="qq",conversation="default"):
+def register(chat_id,gid,uid,prompt,channel="qq",conversation="default",*,scope_override: str | None = None):
     store=state_store()
-    scope=scope_key(channel,gid,uid,conversation)
+    if scope_override is not None:
+        if not re.fullmatch(r'[a-f0-9]{64}', scope_override):
+            raise ValueError("invalid scope override")
+        scope=scope_override
+    else:
+        scope=scope_key(channel,gid,uid,conversation)
     row=store.get_run(chat_id)
     if row:
         if (row["scope"],row["group_id"],row["user_id"]) != (scope,gid,uid):
@@ -124,9 +131,10 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
               search_url: str = "", search_api_key: str = "",
               aux_url: str = "", aux_api_key: str = "", aux_model: str = "",
               enable_image_gen: bool | None = None, usage_scene: str = "",
-              share_group_memory_readonly: bool = False, base_persona: str = "auto"):
+              share_group_memory_readonly: bool = False, base_persona: str = "auto",
+              scope_override: str | None = None, extra_context: str = ""):
     store=state_store()
-    row=register(chat_id,gid,uid,prompt,channel,conversation)
+    row=register(chat_id,gid,uid,prompt,channel,conversation,scope_override=scope_override)
     if row["status"]=="completed": return row["response"]
     if row["status"] not in {"queued"}:
         raise ValueError("该请求已处理或中断，请查看记录后重新发送")
@@ -176,16 +184,24 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                         image=await authorized_image(factory,gid,request["id"])
                         return pin_image(await with_image_identities(image,broker,group))
                     return await broker.dispatch(request)
-                if channel=="qq":
+                if channel=="memory":
+                    # /ai-memory learn request: a normal AI turn that may write
+                    # Markdown notes, never touches the QQ chat cursor.
+                    context,cutoff=("来自 /ai-memory 网页的学习记忆/修改请求；请自主结合笔记与证据判断是否采纳。"
+                                    + "\n" + extra_context),0
+                elif channel=="qq":
                     context,cutoff=await catch_up(factory,store,gid,scope)
                 elif channel=="birthday":
                     # Same DSH/persona/toolchain as normal chat, but this turn
-                    # only reads a snapshot of the group memory and never adds
+                    # only reads the group's Markdown notes and never writes
                     # new memories or advances the group chat cursor.
-                    context,cutoff=("自动生日祝福任务；已只读挂载本群长期记忆，请先全面检索与该群友相关的记忆、"
+                    context,cutoff=("自动生日祝福任务；已只读挂载本群长期记忆笔记，请先全面检索与该群友相关的记忆、"
                                     "聊天记录和游戏数据再编写纯文本群公告，不提炼新记忆。"),0
+                elif channel=="web":
+                    context,cutoff=("网页个人对话；需要群资料时主动检索，不把网页内容写入群记忆。"
+                                    + (("\n\n"+extra_context) if extra_context else "")),0
                 else:
-                    context,cutoff="网页个人对话；需要群资料时主动检索，不把网页内容写入群记忆。" if channel=="web" else "自动报告任务；不提炼长期记忆。",0
+                    context,cutoff="自动报告任务；不提炼长期记忆。",0
                 from .openai_support import is_openai_endpoint
                 from .persona import resolve_base_persona
                 route_provider="openai" if is_openai_endpoint(endpoint) else "deepseek-official"
@@ -218,16 +234,22 @@ async def ask(*,chat_id,gid,uid,prompt,persona,channel,conversation,model,endpoi
                 recent_image_paths=recent_scope_image_paths(store,scope,leases)
                 memory_source_dir=None
                 if gid and (share_group_memory_readonly or channel=="birthday"):
-                    # The group conversation scope owns the group's Mneme data;
-                    # mount a snapshot of it instead of this turn's own scope.
+                    # The group conversation scope owns the group's Markdown
+                    # notes; read them read-only instead of this turn's own.
                     memory_source_dir=(Path(os.getenv("CS_AI_STATE_DIR","data/ai")).resolve()
-                                       /"scopes"/scope_key("qq",gid,"")/"memory")
+                                       /"scopes"/scope_key("qq",gid,"")/"notes")
+                if channel=="memory" and enable_image_gen is None:
+                    enable_image_gen=False
                 effective_image_gen = False if (channel=="birthday" and enable_image_gen is None) else enable_image_gen
-                effective_usage_scene = usage_scene or ("birthday_wish" if channel=="birthday" else "")
+                effective_usage_scene = usage_scene or (
+                    "birthday_wish" if channel=="birthday"
+                    else "memory_learn" if channel=="memory" or (channel=="web" and extra_context)
+                    else "")
                 result=await run_dsh(scope=scope,text=f"QQ用户 {uid}：{prompt}" if uid else prompt,
                     context=context,model=model,endpoint=endpoint,api_key=api_key,dispatch=dispatch,
                     read_paths=recent_image_paths,
-                    remember=channel in {"qq","web"},vision=vision,thinking=thinking,guard=guard if channel!='web' else None,
+                    remember=channel in {"qq","web","memory"},vision=vision,thinking=thinking,
+                    guard=guard if channel not in {"web","memory"} else None,
                     run_id=chat_id,on_event=lambda event:publish(chat_id,event),on_images=images,on_started=started,
                     openai_proxy_url=openai_proxy_url,image_model=image_model,
                     search_url=search_url,search_api_key=search_api_key,

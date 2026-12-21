@@ -927,7 +927,7 @@ def _build_memory_db(path: Path, rows: list[dict]) -> None:
         connection.close()
 
 
-try:  # runner (and therefore memory_browser) needs httpx, present in the venv.
+try:  # Import lazily so a bare Python without runtime deps can still run.
     from ai_runtime import memory_browser as _memory_browser
 except Exception:  # pragma: no cover - bare Python without runtime deps
     _memory_browser = None
@@ -935,50 +935,36 @@ except Exception:  # pragma: no cover - bare Python without runtime deps
 
 @unittest.skipUnless(_memory_browser is not None, "ai_runtime dependencies are not installed")
 class MemoryBrowserUnifiedTests(unittest.TestCase):
+    """The browser now reads Markdown notes and never the Mneme SQLite store."""
+
     def setUp(self):
         from ai_runtime.runner import scope_key
 
-        self.scope_key = scope_key
         self.tmp = tempfile.TemporaryDirectory(prefix="csbot-mem-browser-")
         self.root = Path(self.tmp.name)
         self.scope = scope_key("web", "832126798", "42", "default")
-        self.own_ws = str((self.root / "scopes" / self.scope / "workspace").resolve())
-        self.other_ws = str((self.root / "scopes" / ("f" * 64) / "workspace").resolve())
-        self.db = self.root / "web-memory" / "memory.db"
-        _build_memory_db(self.db, [
-            {"id": "a1", "title": "本群记忆", "content": "本群内容",
-             "workspace_scope": self.own_ws, "workspace_scope_source": "explicit"},
-            {"id": "b1", "title": "别群记忆", "content": "别群内容",
-             "workspace_scope": self.other_ws, "workspace_scope_source": "explicit"},
-            {"id": "u1", "title": "未标注记忆", "content": "未标注内容",
-             "workspace_scope": None, "workspace_scope_source": None},
-        ])
+        self.notes = self.root / "scopes" / self.scope / "notes"
+        self.notes.mkdir(parents=True)
+        (self.notes / "INDEX.md").write_text("# 索引\n\n- members.md：群友称呼\n", encoding="utf-8")
+        (self.notes / "members.md").write_text("# 群友称呼\n\n- 小茶 = QQ 12345\n", encoding="utf-8")
         self.store = Mock()
         self.store.rows = Mock(return_value=[{"ok": 1}])
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_unified_database_filters_by_workspace_scope(self):
-        with env(CS_AI_DSH_MEMORY_DB=str(self.db), CS_AI_DSH_MODE="daemon"):
-            page = _memory_browser.browse(self.store, "832126798", "42", self.scope, root=self.root)
-        ids = [item["id"] for item in page["items"]]
-        self.assertEqual(ids, ["a1"])
-        self.assertEqual(page["total"], 1)
+    def test_notes_are_listed_with_metadata_and_preview(self):
+        page = _memory_browser.list_notes(self.store, "832126798", "42", self.scope, root=self.root)
+        self.assertEqual([item["name"] for item in page["files"]], ["INDEX.md", "members.md"])
+        self.assertEqual(page["files"][0]["title"], "索引")
+        self.assertEqual(page["maxFiles"], 64)
+        self.assertEqual(page["maxBytes"], 524288)
 
-    def test_other_workspace_row_is_not_readable(self):
-        with env(CS_AI_DSH_MEMORY_DB=str(self.db), CS_AI_DSH_MODE="daemon"):
-            with self.assertRaises(PermissionError):
-                _memory_browser.detail(self.store, "832126798", "42", self.scope, "b1", root=self.root)
-            with self.assertRaises(PermissionError):
-                _memory_browser.detail(self.store, "832126798", "42", self.scope, "u1", root=self.root)
-
-    def test_legacy_layout_still_works(self):
-        legacy = self.root / "scopes" / self.scope / "memory" / "memory.db"
-        _build_memory_db(legacy, [{"id": "l1", "title": "旧库", "content": "旧内容"}])
-        with env(CS_AI_DSH_MEMORY_DB=None, CS_AI_DSH_MODE="subprocess"):
-            page = _memory_browser.browse(self.store, "832126798", "42", self.scope, root=self.root)
-        self.assertEqual([item["id"] for item in page["items"]], ["l1"])
+    def test_missing_name_is_not_found_and_traversal_is_rejected(self):
+        with self.assertRaises(FileNotFoundError):
+            _memory_browser.read_note(self.store, "832126798", "42", self.scope, "missing.md", root=self.root)
+        with self.assertRaises(ValueError):
+            _memory_browser.read_note(self.store, "832126798", "42", self.scope, "../INDEX.md", root=self.root)
 
 
 class MigrateMnemeTests(unittest.TestCase):

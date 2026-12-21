@@ -27,7 +27,7 @@ CONFIG = load_file('temporary_schedule_config', ROOT/'plugins/hltv_watcher/confi
 
 def load_render(server):
     path = ROOT/'plugins/hltv_watcher/commands.py'
-    node = next(n for n in ast.parse(path.read_text()).body
+    node = next(n for n in ast.parse(path.read_text(encoding='utf-8')).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == 'render_schedule')
     namespace = {'Bot': object, 'require': lambda _: server, 'logger': Mock(),
                  'config': CONFIG(cs_group_list=[]),

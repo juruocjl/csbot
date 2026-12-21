@@ -564,7 +564,7 @@ class RenderProfileFallbackTest(unittest.TestCase):
                 "inputModalities": ["text", "image"],
             }],
         )
-        self.assertNotIn("summarizeProvider", self.plugin(profile, "mneme")["config"])
+        self.assertIsNone(self.plugin(profile, "mneme"))
 
     def test_probe_state_disables_native_retries(self):
         profile = self.profile(
@@ -586,20 +586,16 @@ class RenderProfileFallbackTest(unittest.TestCase):
         llm = self.plugin(profile, "llm-deepseek")
         self.assertEqual(len(llm["config"]["models"]), 1)
         self.assertEqual(llm["config"]["models"][0]["contextWindow"], 32768)
-        mneme = self.plugin(profile, "mneme")["config"]
-        self.assertEqual(mneme["summarizeProvider"], "deepseek-official")
-        self.assertEqual(mneme["summarizeModel"], "deepseek-flash")
+        self.assertIsNone(self.plugin(profile, "mneme"))
         self.assertEqual(self.pi_ai(profile)["retryPolicy"]["maxRetries"], 1)
 
-    def test_fallback_only_does_not_change_mneme(self):
+    def test_fallback_only_does_not_mount_mneme(self):
         profile = self.profile(
             CSBOT_AUX_PROVIDER="", CSBOT_AUX_MODEL="",
             CSBOT_FALLBACK_PROVIDER="deepseek-official",
             CSBOT_FALLBACK_MODEL="deepseek-flash",
         )
-        mneme = self.plugin(profile, "mneme")["config"]
-        self.assertNotIn("summarizeProvider", mneme)
-        self.assertNotIn("summarizeModel", mneme)
+        self.assertIsNone(self.plugin(profile, "mneme"))
         self.assertFalse(self.plugin(profile, "llm-deepseek").get("disabled", False))
 
     def test_vision_off_keeps_deepseek_routes_text_only(self):
@@ -662,7 +658,7 @@ class BridgeStaticTest(unittest.TestCase):
             [node, "--check", str(BRIDGE)], capture_output=True, text=True
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.source.count("tapUsage(next())"), 3)
+        self.assertEqual(self.source.count("tapUsage(next())"), 2)
 
     def test_fallback_markers_are_wired(self):
         for marker in (
@@ -746,7 +742,7 @@ class BillingAlignmentTest(unittest.TestCase):
             return normalize_dsh_usage(event)
 
     def test_all_scenes_are_billed_as_deepseek(self):
-        for scene in ("chat", "birthday_wish", "compaction", "memory_extract"):
+        for scene in ("chat", "birthday_wish", "compaction", "memory_learn"):
             for peak in (True, False):
                 with self.subTest(scene=scene, peak=peak):
                     item = self.item(scene=scene, peak=peak)

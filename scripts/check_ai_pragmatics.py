@@ -7,7 +7,6 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 from unittest.mock import patch
@@ -34,20 +33,22 @@ async def main():
   for model in opts.models or [c['CS_AI_MODEL']]:
    for name in opts.cases or list(CASES):
     scope=scope_key('qq',model+name,'11111')
+    notes=Path(tmp)/'scopes'/scope/'notes'
     if opts.seed_public_glossary:
-     actions=[]
+     notes.mkdir(parents=True,exist_ok=True)
+     glossary=['# 群内黑话与公开术语','']
      for term,meaning in [('zdbk','zdbk是浙江大学本科教学管理信息服务平台，学生用于选课等本科教学管理。'),('Celechron','Celechron是服务于浙大学生的时间管理工具，提供课表、日程、DDL和成绩查询。')]:
-      data={'schema':'csbot-memory-v1','tier':'foundation','category':'glossary','subject':'公开术语','keys':[term,term.lower()],'text':meaning,'evidence':[],'supersedes':[]}
-      actions.append({'name':'memory_save','arguments':{'title':'已核实公开术语 '+term,'type':'project','content':json.dumps(data,ensure_ascii=False),'source':'public-source-fixture'}})
-     await run_dsh(scope=scope,state_root=Path(tmp),text='',context='',model=model,endpoint=c['CS_AI_URL'],api_key=c['CS_AI_API_KEY'],dispatch=deny,remember=False,memory_only=True,memory_actions=actions)
+      glossary.append(f'- {meaning}')
+     (notes/'INDEX.md').write_text('# 记忆索引\n\n- glossary.md：群内黑话与公开术语\n',encoding='utf-8')
+     (notes/'glossary.md').write_text('\n'.join(glossary)+'\n',encoding='utf-8')
     with patch.object(ScriptSandbox,'run',fixture):
      result=await run_dsh(scope=scope,state_root=Path(tmp),text=CASES[name],context=instruction(None),
       model=model,endpoint=c['CS_AI_URL'],api_key=c['CS_AI_API_KEY'],dispatch=deny,remember=True,thinking=True)
     assert result['reason']['kind']=='completed'
     memories=[]
-    for path in (Path(tmp)/'scopes'/scope/'memory').rglob('*.db'):
-     with sqlite3.connect(path) as db:
-      memories.extend([{'title':r[0],'content':r[1]} for r in db.execute('SELECT title,content FROM memories WHERE forgotten=0')])
+    if notes.is_dir():
+     for path in sorted(notes.glob('*.md')):
+      memories.append({'name':path.name,'content':path.read_text(encoding='utf-8')})
     print(json.dumps({'model':model,'case':name,'answer':[m['content'] for m in result['messages']],
       'tools':[{'name':e['data']['name'],'arguments':e['data'].get('arguments')} for e in result['tools'] if e['type']=='tool/call'],
       'web_results':[e['data'] for e in result['tools'] if e['type']=='tool/result' and any('External web' in str(b) or 'WEB_' in str(b) for b in e['data'].get('message',{}).get('content',[]))], 'memories':memories},ensure_ascii=False),flush=True)

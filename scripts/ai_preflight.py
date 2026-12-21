@@ -119,8 +119,8 @@ async def check(args):
     for name,want in json.loads((runtime/'package.json').read_text())['dependencies'].items():
         installed=runtime/'node_modules'/name/'package.json'
         if not installed.is_file() or json.loads(installed.read_text())['version']!=want:
-            raise ValueError('DSH/Mneme dependency version mismatch; run npm ci --ignore-scripts')
-    print(f'PASS: Python, Node {version}, pinned DSH/Mneme')
+            raise ValueError('DSH runtime dependency version mismatch; run npm ci --ignore-scripts')
+    print(f'PASS: Python, Node {version}, pinned DSH runtime')
     from ai_runtime.source import snapshot_info
     info = snapshot_info()
     print(f'PASS: Git HEAD source snapshot {info["commit"][:12]} '

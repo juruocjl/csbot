@@ -1,6 +1,6 @@
 """DSH process supervisor. One durable scope, one live process at a time."""
 import asyncio
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 import hashlib
 import hmac
 import inspect
@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import threading
 from urllib.parse import urlsplit
@@ -272,7 +271,7 @@ def authorize_forward_media(result, paths: set, register_image_path) -> None:
 
 
 def scope_key(channel: str, group_id: str, user_id: str, conversation="default"):
-    if channel == "qq":
+    if channel in ("qq", "memory"):
         identity = f"qq:{group_id}"
     elif channel == "web":
         identity = f"web:{group_id}:{user_id}:{conversation}"
@@ -285,48 +284,10 @@ def scope_key(channel: str, group_id: str, user_id: str, conversation="default")
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
-def _snapshot_memory_dir(source_dir: Path, target_dir: Path) -> bool:
-    """Hot-copy a group's Mneme SQLite database for read-only mounting.
-
-    The SQLite online backup API copies a consistent snapshot including data
-    still sitting in the source ``-wal`` file, without taking any write lock on
-    the live database. Only a regular ``memory.db`` is accepted, so a symlink
-    cannot redirect the snapshot to an unrelated file.
-    """
-    source = Path(source_dir)
-    info = source / "memory.db"
-    target = Path(target_dir)
-    if not source.is_dir() or info.is_symlink() or not info.is_file():
-        return False
-    if source.resolve() == target.resolve():
-        return False  # never snapshot a directory onto itself
-    target.mkdir(parents=True, exist_ok=True)
-    os.chmod(target, 0o700)
-    destination = target / "memory.db"
-    for suffix in ("", "-wal", "-shm"):
-        stale = destination.with_name(destination.name + suffix)
-        if stale.exists() or stale.is_symlink():
-            stale.unlink(missing_ok=True)
-    src_conn = sqlite3.connect(f"file:{info}?mode=ro", uri=True)
-    try:
-        dst_conn = sqlite3.connect(destination)
-        try:
-            src_conn.backup(dst_conn)
-            dst_conn.commit()
-        finally:
-            dst_conn.close()
-    finally:
-        src_conn.close()
-    os.chmod(destination, 0o600)
-    return True
-
-
 def render_profile(env):
     values={"$"+key:value for key,value in env.items()}
     provider=env.get("CSBOT_PROVIDER","deepseek-official")
     values["$CSBOT_PROVIDER"]=provider
-    values["$REMEMBER"]=env["CSBOT_REMEMBER"]=="1"
-    values["@modusensus/dsh-mneme"]=str(RUNTIME/"dsh/mneme.mjs")
     values["$MODELS"]=[{"id":env["CSBOT_MODEL"],"contextWindow":int(env["DSH_CONTEXT_WINDOW"]),
                         "maxTokens":8192,"inputModalities":["text","image"] if env["CSBOT_VISION"]=="1" else ["text"]}]
     def replace(value):
@@ -365,17 +326,6 @@ def render_profile(env):
                 else:
                     profile[index]={"id":"llm-deepseek","disabled":True}
                 break
-        if aux_enabled:
-            for entry in profile:
-                if not isinstance(entry,dict): continue
-                for item in entry.get("insert") or []:
-                    if isinstance(item,dict) and item.get("id")=="mneme":
-                        mneme_config=dict(item.get("config") or {})
-                        mneme_config["summarizeProvider"]=env["CSBOT_AUX_PROVIDER"]
-                        mneme_config["summarizeModel"]=env["CSBOT_AUX_MODEL"]
-                        mneme_config["summarizeReasoningEffort"]="off"
-                        item["config"]=mneme_config
-                        break
         model=env["CSBOT_MODEL"]
         non_reasoning=is_openai_non_reasoning_model(model)
         model_profile={
@@ -620,7 +570,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
                            fallback_model, aux_provider, aux_model, image_gen_enabled, workspace,
                            paths, authorized_image_paths, image_views, dispatch_rpc, report_usage,
                            usage_events, fallback_state, breaker, route_mode, route_decision, probe_lease,
-                           memory_scope_workspace, read_only_memory, diagnostics,
+                           notes_dir, read_only_memory, diagnostics,
                            api_key, effective_api_key, original_model, model_endpoint,
                            browser_fetch_enabled=False, image_send_enabled=False,
                            html_render_enabled=False):
@@ -652,29 +602,6 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
     rpc_host=_LocalRpcHost(dispatch_rpc).start()
     started_reported=[False]
 
-    if read_only_memory and memory_scope_workspace:
-        # The birthday turn runs with the group workspace as its session cwd, so
-        # DATA.md/CSQAQ.md/SOURCE.md must be readable there. Only fill gaps: an
-        # existing main-group SOURCE.md is never overwritten, and the next normal
-        # group turn rebuilds its own snapshot as usual.
-        borrow=Path(memory_scope_workspace)
-        borrow.mkdir(parents=True,exist_ok=True)
-        os.chmod(borrow,0o700)
-        for name in ("DATA.md","CSQAQ.md","SOURCE.md"):
-            source=(RUNTIME/name) if name in ("DATA.md","CSQAQ.md") else (workspace/name)
-            target=borrow/name
-            if source.is_file() and not target.exists():
-                shutil.copyfile(source,target)
-                try: os.chmod(target,0o600)
-                except OSError: pass
-        # Keep this turn's own freshly written docs explicitly authorized too;
-        # `read("SOURCE.md")` resolves against the session cwd, but an absolute
-        # path to the turn's snapshot must still pass the guard.
-        for name in ("DATA.md","CSQAQ.md","SOURCE.md"):
-            own=workspace/name
-            if own.is_file():
-                paths.add(str(own))
-
     async def mark_started():
         if started_reported[0]:
             return
@@ -686,7 +613,7 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
         "runId": run_id or str(uuid4()), "scope": scope, "sessionId": f"csbot-{scope}",
         "workspace": str(workspace), "title": session_title, "text": text, "context": context,
         "systemPrompt": system_prompt, "remember": remember,
-        "readOnlyMemory": read_only_memory, "memoryScopeWorkspace": memory_scope_workspace,
+        "readOnlyMemory": read_only_memory, "memoryDir": str(notes_dir),
         "guard": guard, "readPaths": list(paths), "imageReadPaths": list(authorized_image_paths),
         "provider": provider, "model": model, "thinking": thinking, "vision": vision,
         "imageGenEnabled": image_gen_enabled, "imageSendEnabled": bool(image_send_enabled),
@@ -830,8 +757,8 @@ async def _run_daemon_turn(*, scope, text, context, remember, guard, compact, ru
 
 async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: str,
                   api_key: str, dispatch, read_paths=(), remember=True,
-                  vision=False, thinking=False, state_root: Path | None=None, diagnostics=None, guard=None, legacy_memory="", compact=False,
-                  run_id=None,on_event=None,on_images=None,on_started=None,memory_only=False,memory_check_titles=(),memory_actions=(),
+                  vision=False, thinking=False, state_root: Path | None=None, diagnostics=None, guard=None, compact=False,
+                  run_id=None,on_event=None,on_images=None,on_started=None,
                   openai_proxy_url: str | None=None, image_model: str | None=None,
                   search_url: str="", search_api_key: str="", enable_image_gen: bool | None=None,
                   enable_image_send: bool | None=None,
@@ -855,7 +782,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
     effective_api_key=api_key
     effective_provider="openai" if use_openai else "deepseek-official"
     effective_model=model
-    if use_openai and not memory_only:
+    if use_openai:
         fallback_route=resolve_openai_fallback(endpoint,aux_url=aux_url,aux_api_key=aux_api_key,
                                                aux_model=aux_model,search_url=search_url,
                                                search_api_key=search_api_key)
@@ -881,23 +808,30 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
     # Sending a picture is a language-model capability: it survives the deepseek-flash
     # fallback (charts, already-authorized group images) and never spends the
     # generate_image budget. Memory-only turns and non-delivery channels stay off.
-    image_send_enabled=bool(not memory_only and on_images is not None
-                            and enable_image_send is not False)
+    image_send_enabled=bool(on_images is not None and enable_image_send is not False)
     # HTML → PNG rendering stays available during the multimodal fallback; it is
-    # disabled only for offline memory maintenance or an explicit operator switch.
-    html_render_enabled=bool(not memory_only
-                             and os.getenv("CS_AI_HTML_RENDER_ENABLE","1").strip()!="0")
+    # disabled only by an explicit operator switch.
+    html_render_enabled=bool(
+        os.getenv("CS_AI_HTML_RENDER_ENABLE","1").strip()!="0")
     try:
         if fallback_active:
             image_gen_enabled=False
         elif use_openai:
-            image_gen_enabled=bool(not memory_only and enable_image_gen is not False and effective_image_model)
+            image_gen_enabled=bool(enable_image_gen is not False and effective_image_model)
         else:
             image_gen_enabled=bool(enable_image_gen is True and effective_image_model)
-        with source_snapshot() if not memory_only else nullcontext(None) as code_snapshot:
+        with source_snapshot() as code_snapshot:
             root=(state_root or Path(os.getenv("CS_AI_STATE_DIR","data/ai"))).resolve()/"scopes"/scope
             workspace=root/"workspace"
             workspace.mkdir(parents=True,exist_ok=True)
+            # Markdown notes live beside the workspace; a read-only borrowed
+            # (birthday) turn never creates or writes them.
+            notes_dir=(Path(memory_source_dir).resolve() if memory_source_dir is not None
+                       else (root/"notes"))
+            if not read_only_memory:
+                notes_dir.mkdir(parents=True,exist_ok=True)
+                try: os.chmod(notes_dir,0o700)
+                except OSError: pass
             # Generated scratch artifacts live for one turn. Chat thumbnails and
             # normalized DSH previews retain their separate persistence policy.
             artifacts=workspace/'artifacts'
@@ -918,13 +852,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 if source.is_file(): shutil.copyfile(source,workspace/filename)
             # Explicit UTF-8: DSH's read tool rejects non-UTF-8 text, and the
             # Windows default code page is not UTF-8.
-            (workspace/"SOURCE.md").write_text(code_snapshot.guide if code_snapshot else "本次离线记忆维护未开放源码。\n", encoding="utf-8")
-            if memory_source_dir is not None and dsh_mode!="daemon":
-                # Mount a point-in-time copy of the source group's Mneme database;
-                # the live group memory is never opened for writing by this turn.
-                # In daemon mode the read-only borrow is served by Mneme's own
-                # `workspace_scope` filter instead of a per-turn database copy.
-                _snapshot_memory_dir(Path(memory_source_dir), root/"memory")
+            (workspace/"SOURCE.md").write_text(code_snapshot.guide, encoding="utf-8")
             executable=_resolve_dsh_command()
             # No bot, database, SSH, proxy, or unrelated provider secrets inherited.
             if fallback_active:
@@ -950,7 +878,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             env.update({"DSH_HOME":str(root/"harness"),
                  "DSH_CONTEXT_WINDOW":context_window,
                  "DSH_SYSTEM_PROMPT":system_prompt,"CSBOT_MODEL":effective_model,
-                 "CSBOT_MEMORY_DIR":str(root/"memory"),"CSBOT_WORKSPACE":str(workspace),
+                 "CSBOT_MEMORY_DIR":str(notes_dir),"CSBOT_WORKSPACE":str(workspace),
                  "CSBOT_BRIDGE":str(RUNTIME/"dsh/bridge.mjs"),"CSBOT_REMEMBER":"1" if remember else "0",
                  "CSBOT_VISION":"1" if vision else "0","CSBOT_THINKING":"1" if thinking else "0",
                  "NODE_OPTIONS":"--max-old-space-size=256"})
@@ -985,17 +913,16 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     env["CSBOT_LLM_PROXY_HOST"]=(urlsplit(endpoint.strip()).hostname or "").lower()
                 # Side channel is resolved before the profile is rendered; without a
                 # DeepSeek credential everything degrades to the primary channel.
-                if not memory_only:
-                    aux=resolve_deepseek_aux(endpoint,aux_url=aux_url,aux_api_key=aux_api_key,
-                                             aux_model=aux_model,search_url=search_url,
-                                             search_api_key=search_api_key)
-                    if aux is not None:
-                        env["DEEPSEEK_API_KEY"]=aux["api_key"]
-                        env["DEEPSEEK_BASE_URL"]=aux["base_url"]
-                        env["CSBOT_AUX_PROVIDER"]=aux["provider"]
-                        env["CSBOT_AUX_MODEL"]=aux["model"]
-                        env["CSBOT_AUX_CONTEXT_WINDOW"]=os.getenv("CS_AI_AUX_CONTEXT_WINDOW","65536")
-                if fallback_route is not None and not memory_only:
+                aux=resolve_deepseek_aux(endpoint,aux_url=aux_url,aux_api_key=aux_api_key,
+                                         aux_model=aux_model,search_url=search_url,
+                                         search_api_key=search_api_key)
+                if aux is not None:
+                    env["DEEPSEEK_API_KEY"]=aux["api_key"]
+                    env["DEEPSEEK_BASE_URL"]=aux["base_url"]
+                    env["CSBOT_AUX_PROVIDER"]=aux["provider"]
+                    env["CSBOT_AUX_MODEL"]=aux["model"]
+                    env["CSBOT_AUX_CONTEXT_WINDOW"]=os.getenv("CS_AI_AUX_CONTEXT_WINDOW","65536")
+                if fallback_route is not None:
                     # Layer 2: arm the in-turn step-level fallback. The aux channel
                     # already owns DEEPSEEK_* when it resolved; never overwrite it.
                     env.setdefault("DEEPSEEK_API_KEY",fallback_route["api_key"])
@@ -1017,7 +944,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             if image_send_enabled:
                 env["CSBOT_IMAGE_SEND_ENABLED"]="1"
             env["CSBOT_HTML_RENDER_ENABLED"]="1" if html_render_enabled else "0"
-            if not memory_only: env.update(web_environment(effective_endpoint,effective_api_key,search_url=search_url,search_api_key=search_api_key))
+            env.update(web_environment(effective_endpoint,effective_api_key,search_url=search_url,search_api_key=search_api_key))
             def _redact(value):
                 # Diagnostics are crash forensics only: neither side-channel keys nor
                 # the DeepSeek endpoint may ever appear in an operational log.
@@ -1078,9 +1005,9 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
             browser_fetch_calls=0
             html_render_calls=0
             issue_report_calls=0
-            # Capability stays off for memory-only turns and when the operator
-            # disabled it; it survives a deepseek-flash fallback.
-            browser_fetch_enabled=bool(not memory_only and env.get("CSBOT_WEB_ENABLED")=="1"
+            # Capability stays off when the operator disabled it; it survives a
+            # deepseek-flash fallback.
+            browser_fetch_enabled=bool(env.get("CSBOT_WEB_ENABLED")=="1"
                                        and env.get("CSBOT_BROWSER_FETCH_ENABLED")!="0")
             usage_events=[]
             fallback_state={"event":None,"active":fallback_active}
@@ -1108,8 +1035,6 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 value['note']=('csdata.artifact 仅导出本地文件，不会自动发送；'
                                                '请调用 send_image 传入 artifacts 中的路径发送给用户。')
                         elif event['method']=='csqaq_api':
-                            if memory_only:
-                                raise ValueError('CSQAQ API 在离线记忆维护轮次不可用')
                             # The RPC envelope already uses `method` for the
                             # bridge verb; the tool's HTTP verb travels as
                             # `apiMethod` to avoid that name collision.
@@ -1269,10 +1194,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     except Exception as exc:
                         return {'type':'rpc_result','id':event['id'],
                                 'error':str(exc)[:500] if isinstance(exc,ValueError) else type(exc).__name__}
-            if dsh_mode=="daemon" and not memory_only:
-                # Offline memory maintenance deliberately keeps the one-shot
-                # subprocess: it must not append to a live group session and
-                # reuses its dedicated import profile.
+            if dsh_mode=="daemon":
                 return await _run_daemon_turn(
                     scope=scope,text=text,context=context,remember=remember,
                     guard=guard is not None,compact=compact,run_id=run_id,
@@ -1290,15 +1212,14 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                     usage_events=usage_events,
                     fallback_state=fallback_state,breaker=breaker,route_mode=route_mode,
                     route_decision=route_decision,probe_lease=probe_lease,
-                    memory_scope_workspace=(str(Path(memory_source_dir).parent/"workspace")
-                                            if memory_source_dir is not None and read_only_memory else ""),
+                    notes_dir=notes_dir,
                     read_only_memory=read_only_memory,diagnostics=diagnostics,
                     api_key=api_key,effective_api_key=effective_api_key,
                     original_model=model,model_endpoint=endpoint,
                     browser_fetch_enabled=browser_fetch_enabled,
                     image_send_enabled=image_send_enabled,
                     html_render_enabled=html_render_enabled)
-            profile=root/("memory-import-profile.json" if memory_only else "profile.json")
+            profile=root/"profile.json"
             profile.write_text(json.dumps(render_profile(env)))
             async with LIVE_SLOTS:
                 # The shared fallback cache is disposable but not self-healing after
@@ -1312,7 +1233,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                 else:
                     if repaired:
                         logger.warning("DSH profile cache was incompatible and has been rebuilt: %s",repaired)
-                if not memory_only and artifacts.is_dir():
+                if artifacts.is_dir():
                     for path in artifacts.iterdir():
                         if path.is_file() and not path.is_symlink(): path.unlink()
                 if on_started:await on_started()
@@ -1358,7 +1279,7 @@ async def run_dsh(*, scope: str, text: str, context: str, model: str, endpoint: 
                                 request={"type":"start","sessionId":"csbot-"+scope,"text":text,
                                          "context":context,"remember":remember,"readPaths":list(paths),
                                          "imageReadPaths":list(authorized_image_paths),"guard":guard is not None,
-                                         "legacyMemory":legacy_memory,"compact":compact,"memoryOnly":memory_only,"memoryCheckTitles":list(memory_check_titles),"memoryActions":list(memory_actions)}
+                                         "compact":compact}
                                 await send(request)
                                 if run_id:ACTIVE[run_id]=steer
                             elif event['type']=='steer_ack':

@@ -55,7 +55,7 @@ class Response:
 
 
 def load_poll():
-    tree = ast.parse((PLUGIN / "__init__.py").read_text())
+    tree = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
              and node.name in ("get_live_status", "live_watcher")]
     for node in nodes:

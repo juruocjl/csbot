@@ -509,7 +509,7 @@ def test_bridge_daemon_register_tool_and_runner_dispatches_it(module):
     assert "name:'csqaq_api'" in bridge
     assert "rpc('csqaq_api'" in bridge
     assert "apiMethod: args.method ?? 'GET'" in bridge
-    assert "if(!req.memoryOnly) allow.add('csqaq_api')" in bridge
+    assert "allow.add('csqaq_api')" in bridge
     assert "Read CSQAQ.md first" in bridge
 
     assert "name: 'csqaq_api'" in daemon
@@ -562,11 +562,11 @@ def test_csqa_doc_exists_and_is_copied_for_read(module):
 
     assert "CSQAQ.md" in data
     assert 'csdata.call("csqaq_api"' in data
-    # Every turn copies CSQAQ.md next to DATA.md; the borrowed birthday
-    # workspace gets the same file, so the read guard sees it as in-workspace.
+    # Every turn copies CSQAQ.md next to DATA.md; the birthday turn uses its
+    # own workspace and reads the group's Markdown notes explicitly.
     assert 'for filename in ("DATA.md","CSQAQ.md"):' in runner
-    assert 'for name in ("DATA.md","CSQAQ.md","SOURCE.md"):' in runner
     assert "shutil.copyfile(source,workspace/filename)" in runner
+    assert "CSBOT_MEMORY_DIR\":str(notes_dir)" in runner
 
 
 def main():

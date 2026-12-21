@@ -236,7 +236,7 @@ def build_birthday_prompt(*, group_id: str, user_id: str, display_name: str,
 寿星信息：QQ={user_id}，当前群名片={card or '无'}，QQ 昵称={nickname or '无'}，参考称呼={display_name}（{source_line}）。
 {year_line}
 【第一步：动笔前必须先全面检索】
-1. 先用 memory_search 分别按 QQ 号、群名片、QQ 昵称及查到的外号检索，摸清对方在群里的常用外号、性格、口头禅、标志性名场面与常聊话题。
+1. 先看上下文里的 INDEX.md，再用 memory_read（如 members.md、glossary.md）与 memory_search 按 QQ 号、群名片、QQ 昵称及查到的外号检索，摸清对方在群里的常用外号、性格、口头禅、标志性名场面与常聊话题。
 2. 再用 execute_python 调用 csdata 检索其历史群聊发言与被提及记录（csdata.search / csdata.query），以及绑定信息、CS 战绩与常玩游戏（members / profiles / matches_pw / matches_gp / game_history / points_today）。
 
 【第二步：写作风格——用“一本正经的夸张反差”消解 AI 味】

@@ -50,7 +50,7 @@ def event(eid, status='live'):
 
 def load():
     nodes=[]
-    for node in ast.parse((PLUGIN/'__init__.py').read_text()).body:
+    for node in ast.parse((PLUGIN/'__init__.py').read_text(encoding='utf-8')).body:
         if isinstance(node,ast.Assign) and all(isinstance(t,ast.Name) and t.id.isupper() for t in node.targets): nodes.append(node)
         elif isinstance(node,ast.AsyncFunctionDef) and node.name in FUNCTIONS:
             node.decorator_list=[]; nodes.append(node)

@@ -114,59 +114,6 @@ class BirthdayStateStoreTest(unittest.TestCase):
         self.assertFalse(store.can_read('run-birthday', '999', '1001'))
 
 
-class MemorySnapshotTest(unittest.TestCase):
-    def test_wal_snapshot_is_consistent_and_independent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / 'source'
-            source.mkdir()
-            live = sqlite3.connect(source / 'memory.db')
-            try:
-                live.execute('PRAGMA journal_mode=WAL')
-                live.execute('CREATE TABLE memory(id INTEGER PRIMARY KEY, text TEXT)')
-                live.execute("INSERT INTO memory(text) VALUES('未 checkpoint 的记忆')")
-                live.commit()
-                self.assertTrue((source / 'memory.db-wal').exists())
-
-                target = Path(tmp) / 'target'
-                self.assertTrue(runner._snapshot_memory_dir(source, target))
-                copied = sqlite3.connect(target / 'memory.db')
-                try:
-                    rows = copied.execute('SELECT text FROM memory').fetchall()
-                finally:
-                    copied.close()
-                self.assertEqual(rows, [('未 checkpoint 的记忆',)])
-
-                # The copy is a real snapshot: later source writes stay invisible.
-                live.execute("INSERT INTO memory(text) VALUES('后续写入')")
-                live.commit()
-                copied = sqlite3.connect(target / 'memory.db')
-                try:
-                    count = copied.execute('SELECT count(*) FROM memory').fetchone()[0]
-                finally:
-                    copied.close()
-                self.assertEqual(count, 1)
-                self.assertEqual(live.execute('SELECT count(*) FROM memory').fetchone()[0], 2)
-            finally:
-                live.close()
-
-    def test_missing_source_is_silent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertFalse(runner._snapshot_memory_dir(Path(tmp) / 'missing',
-                                                         Path(tmp) / 'out'))
-
-    def test_symlinked_memory_db_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / 'source'
-            source.mkdir()
-            real = Path(tmp) / 'real.db'
-            real.write_bytes(b'')
-            try:
-                (source / 'memory.db').symlink_to(real)
-            except (OSError, NotImplementedError):
-                self.skipTest('symlinks unavailable')
-            self.assertFalse(runner._snapshot_memory_dir(source, Path(tmp) / 'out'))
-
-
 class _FakeStdin:
     def __init__(self) -> None:
         self.messages: list[dict] = []
@@ -216,16 +163,10 @@ class RunnerEnvironmentTest(unittest.IsolatedAsyncioTestCase):
                             runtime / 'dsh' / 'profile.json')
             (runtime / 'dsh' / 'node_modules' / '.bin' / 'dsh').write_bytes(b'')
 
-            source = root / 'group-memory'
+            source = root / 'group-notes'
             source.mkdir()
-            live = sqlite3.connect(source / 'memory.db')
-            try:
-                live.execute('PRAGMA journal_mode=WAL')
-                live.execute('CREATE TABLE memory(id INTEGER PRIMARY KEY, text TEXT)')
-                live.execute("INSERT INTO memory(text) VALUES('群记忆')")
-                live.commit()
-            finally:
-                live.close()
+            (source / 'INDEX.md').write_text('# 群记忆索引\n\n- members.md：称呼\n', encoding='utf-8')
+            (source / 'members.md').write_text('# 群友称呼\n\n- 小茶 = QQ 12345\n', encoding='utf-8')
 
             captured: dict = {}
             process = _FakeProcess([
@@ -262,13 +203,11 @@ class RunnerEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(env['CSBOT_MEMORY_READONLY'], '1')
             self.assertEqual(env['CSBOT_REMEMBER'], '0')
             self.assertNotIn('CSBOT_IMAGE_GEN_ENABLED', env)
-            mounted = root / 'state' / 'scopes' / scope / 'memory' / 'memory.db'
-            self.assertTrue(mounted.is_file())
-            copied = sqlite3.connect(mounted)
-            try:
-                self.assertEqual(copied.execute('SELECT text FROM memory').fetchone()[0], '群记忆')
-            finally:
-                copied.close()
+            self.assertEqual(env['CSBOT_MEMORY_DIR'], str(source.resolve()))
+            self.assertEqual((source / 'INDEX.md').read_text(encoding='utf-8'),
+                             '# 群记忆索引\n\n- members.md：称呼\n')
+            self.assertFalse((root / 'state' / 'scopes' / scope / 'notes').exists())
+            self.assertFalse((root / 'state' / 'scopes' / scope / 'memory').exists())
 
 
 def _load_plugin() -> dict:
@@ -749,9 +688,10 @@ class BridgeContractTest(unittest.TestCase):
     def test_bridge_uses_configurable_usage_scene_and_readonly_memory_tools(self) -> None:
         source = (REPO / 'ai_runtime' / 'dsh' / 'bridge.mjs').read_text(encoding='utf-8')
         self.assertIn("process.env.CSBOT_USAGE_SCENE || 'chat'", source)
-        self.assertIn("process.env.CSBOT_MEMORY_READONLY==='1'", source)
-        self.assertIn("allow.delete('memory_save')", source)
-        self.assertIn("allow.delete('memory_forget')", source)
+        self.assertIn("process.env.CSBOT_MEMORY_READONLY === '1'", source)
+        self.assertIn("allow.add('memory_write')", source)
+        self.assertIn("allow.add('memory_delete')", source)
+        self.assertNotIn("memory_save", source)
         self.assertIn("const emitAndExit =", source)
         self.assertNotIn("process.exit(0);\n", source)
 
@@ -782,7 +722,10 @@ class BridgeContractTest(unittest.TestCase):
                        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_dsh')
         args = {arg.arg for arg in run_dsh.args.kwonlyargs}
         self.assertTrue({'memory_source_dir', 'read_only_memory', 'usage_scene'} <= args)
-        self.assertLess(source.index('_snapshot_memory_dir(Path(memory_source_dir)'),
+        self.assertNotIn('_snapshot_memory_dir', source)
+        self.assertIn('notes_dir=(Path(memory_source_dir).resolve()', source)
+        self.assertIn('if not read_only_memory:', source)
+        self.assertLess(source.index('notes_dir.mkdir'),
                         source.index('create_subprocess_exec'))
 
     def test_node_syntax_check_when_available(self) -> None:

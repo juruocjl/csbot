@@ -393,7 +393,7 @@ class DeepSeekSideChannelTest(unittest.TestCase):
     """Side-channel calls must bill as `deepseek`, never `deepseek-official`."""
 
     def test_dsh_memory_scenes_canonicalize_and_price(self):
-        for scene in ('memory_extract', 'memory_verify'):
+        for scene in ('memory_learn', 'chat'):
             with self.subTest(scene=scene):
                 event = _usage_event(
                     provider='deepseek-official', model='deepseek-flash', scene=scene,
@@ -462,12 +462,12 @@ class DeepSeekSideChannelTest(unittest.TestCase):
                 ),
                 normalize_dsh_usage(_usage_event(
                     provider='deepseek-official', model='deepseek-flash',
-                    scene='memory_extract', uncached_input_tokens=300,
+                    scene='memory_learn', uncached_input_tokens=300,
                     cached_tokens=100, output_tokens=30,
                 )),
                 normalize_dsh_usage(_usage_event(
                     provider='deepseek-official', model='deepseek-flash',
-                    scene='memory_verify', uncached_input_tokens=120,
+                    scene='compaction', uncached_input_tokens=120,
                     cached_tokens=80, output_tokens=12,
                 )),
             ]
@@ -481,8 +481,8 @@ class DeepSeekSideChannelTest(unittest.TestCase):
             [
                 ('openai', 'gpt-6.2-sol', 'chat'),
                 ('deepseek', 'deepseek-flash', 'output_guard'),
-                ('deepseek', 'deepseek-flash', 'memory_extract'),
-                ('deepseek', 'deepseek-flash', 'memory_verify'),
+                ('deepseek', 'deepseek-flash', 'memory_learn'),
+                ('deepseek', 'deepseek-flash', 'compaction'),
             ],
         )
         summary = store.run_usage_summary('mix-1')
@@ -783,17 +783,16 @@ class BridgeHookTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         else:  # pragma: no cover - delivery machines have Node installed
             self.skipTest('node is not installed')
-        self.assertEqual(source.count('tapUsage(next())'), 3)
-        for scene in ('memory_extract', 'memory_verify', 'compaction', 'chat'):
+        self.assertEqual(source.count('tapUsage(next())'), 2)
+        for scene in ('compaction', 'chat'):
             self.assertIn(f"'{scene}'", source)
         for field in ('uncached_input_tokens', 'cached_tokens', 'cache_write_tokens',
                       'output_tokens', 'reasoning_tokens'):
             self.assertIn(f'{field}: Number(chunk.usage.', source)
-        # Dual-provider side channel: memory verify/distill may target the
-        # domestic direct provider, and billing must read `deepseek`.
+        # Primary-channel fallback keeps the domestic provider mounted and
+        # billing must read `deepseek`.
         for marker in (
-            'CSBOT_AUX_PROVIDER', 'CSBOT_AUX_MODEL', 'provider:auxProvider',
-            'model:auxModel', 'canonicalProvider',
+            'CSBOT_FALLBACK_PROVIDER', 'CSBOT_FALLBACK_MODEL', 'canonicalProvider',
             "value.toLowerCase() === 'deepseek-official' ? 'deepseek'",
             'provider: canonicalProvider(options.provider || provider)',
         ):

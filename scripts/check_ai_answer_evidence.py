@@ -1,7 +1,8 @@
 """Real-model reply evaluation, synthetic data only; review printed answers manually.
 
-Read CS_AI_MODEL/CS_AI_URL/CS_AI_API_KEY from JSON stdin. Runs native DSH/Mneme
-in temporary scopes. Script results are fixtures: no Docker, business DB or QQ.
+Read CS_AI_MODEL/CS_AI_URL/CS_AI_API_KEY from JSON stdin. Runs native DSH with
+Markdown memory notes in temporary scopes. Script results are fixtures: no
+Docker, business DB or QQ.
 This checks behavior, not a guarantee against future unsupported model output.
 """
 import asyncio
@@ -40,8 +41,16 @@ async def main():
                            model=config["CS_AI_MODEL"], endpoint=config["CS_AI_URL"],
                            api_key=config["CS_AI_API_KEY"], remember=False)
             if memory:
-                await run_dsh(**options, text="", context="", memory_only=True,
-                              memory_actions=[{"name": "memory_save", "arguments": memory}])
+                notes = Path(tmp) / "scopes" / options["scope"] / "notes"
+                notes.mkdir(parents=True, exist_ok=True)
+                try:
+                    note_text = json.loads(memory["content"]).get("text", "")
+                except (TypeError, ValueError):
+                    note_text = memory["content"]
+                (notes / "INDEX.md").write_text(
+                    "# 记忆索引\n\n- glossary.md：本群黑话确认\n", encoding="utf-8")
+                (notes / "glossary.md").write_text(
+                    f"# 本群黑话\n\n{note_text}\n", encoding="utf-8")
             with patch.object(ScriptSandbox, "run", script_fixture):
                 result = await run_dsh(**options, text=question,
                                       context=instruction(None) + "\n" + context, thinking=True)

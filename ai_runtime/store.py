@@ -299,7 +299,7 @@ class StateStore:
         if before is not None and (type(before) is not int or not 0 < before < 2**63):
             raise ValueError('invalid list cursor')
         rows = self.rows("""SELECT rowid AS cursor,id,substr(request,1,300) AS request,status,channel,created_at
-            FROM runs WHERE group_id=? AND (channel IN ('qq','report','birthday') OR (channel='web' AND user_id=?))
+            FROM runs WHERE group_id=? AND (channel IN ('qq','report','birthday','memory') OR (channel='web' AND user_id=?))
             AND (? IS NULL OR rowid<?) ORDER BY rowid DESC LIMIT 31""", (gid, uid, before, before))
         page = rows[:30]
         cursor = page[-1]['cursor'] if len(rows)>30 else None
@@ -309,7 +309,7 @@ class StateStore:
     def can_read(self, key: str, gid: str, uid: str) -> bool:
         row = self.get_run(key)
         return bool(gid and uid and row and row["group_id"] == gid and
-                    (row["channel"] in ('qq', 'report', 'birthday') or (row["channel"] == 'web' and row["user_id"] == uid)))
+                    (row["channel"] in ('qq', 'report', 'birthday', 'memory') or (row["channel"] == 'web' and row["user_id"] == uid)))
 
     def get_birthday_cooldown(self, user_id: str) -> int | None:
         rows = self.rows('SELECT updated_at FROM birthday_cooldowns WHERE user_id=?', (str(user_id),))

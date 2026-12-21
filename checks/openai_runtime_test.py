@@ -458,17 +458,14 @@ class RenderProfileTest(unittest.TestCase):
                 }
             ],
         )
-        mneme = self.plugin_config(profile, "mneme")
-        self.assertEqual(mneme["summarizeProvider"], "deepseek-official")
-        self.assertEqual(mneme["summarizeModel"], "deepseek-flash")
-        self.assertEqual(mneme["summarizeReasoningEffort"], "off")
+        self.assertIsNone(self.plugin_config(profile, "mneme"))
         self.assertEqual(self.plugin_config(profile, "compaction"), {})
 
     def test_openai_mode_without_aux_key_stays_single_provider(self):
         profile = render_profile(self.env(CSBOT_PROVIDER="openai"))
         llm = next(item for item in profile if item.get("id") == "llm-deepseek")
         self.assertTrue(llm["disabled"])
-        self.assertNotIn("summarizeProvider", self.plugin_config(profile, "mneme") or {})
+        self.assertIsNone(self.plugin_config(profile, "mneme"))
 
 
 def _png_bytes(color=(10, 20, 30), size=(8, 8)):

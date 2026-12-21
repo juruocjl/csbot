@@ -12,4 +12,4 @@ mkdir -p "$node_prefix"
 tar -xJf "$temporary/node.tar.xz" -C "$node_prefix" --strip-components=1
 export PATH="$node_prefix/bin:$PATH"
 npm ci --prefix ai_runtime/dsh --ignore-scripts --no-audit --no-fund
-echo 'DSH/Mneme installed. Build the script image and run ai_preflight.py as the service identity.'
+echo 'DSH runtime installed. Build the script image and run ai_preflight.py as the service identity.'

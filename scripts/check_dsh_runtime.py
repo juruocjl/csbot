@@ -18,6 +18,7 @@ from ai_runtime.runner import run_dsh,scope_key,SYSTEM_PROMPT,readable_image_vie
 
 REQUESTS=[]
 IMAGE_VIEW_PATH=None
+DENY_PATH="/etc/passwd"
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -31,39 +32,51 @@ class Provider(BaseHTTPRequestHandler):
             # to acknowledge the tool cycle, not interpret the image itself.
             body={"messages":[{"role":"tool","content":"image payload"}],"tools":[{}]}
         REQUESTS.append(body)
-        messages=[m for m in body["messages"] if not (m.get("role")=="user" and "群聊基础知识（资料" in str(m.get("content")) and "完整证据目录" not in str(m.get("content")))]
+        messages=body["messages"]
+        last_assistant=max((i for i,item in enumerate(messages) if item.get("role")=="assistant"),default=-1)
+        last_tool=max((i for i,item in enumerate(messages) if item.get("role")=="tool"),default=-1)
+        tool_continuation=last_tool>last_assistant
+        current=""
+        for item in reversed(messages):
+            if item.get("role")!="user":
+                continue
+            content=str(item.get("content",""))
+            if content.startswith("Current runtime context"):
+                continue
+            current=content
+            break
         if not body.get("tools"):
-            time.sleep(0.3)  # Catch exit-before-distillation races with real latency.
-            content='[{"type":"preference","title":"fixture preference","content":"QQ 123 喜欢茶。","importance":4}]'
-            if '核验群聊记忆。' in str(messages):
-                content='{"approved":true}'
-            elif 'LAYER_FOUNDATION' in str(messages):
-                catalog=json.loads(messages[-1]['content'].split('：\n',1)[1].split('\n已有基础知识',1)[0])
-                ref=next(e for e in catalog if e['kind']=='user')
-                content=json.dumps([{'title':'小茶称呼','content':'小茶是QQ 22222（茶茶）。','tier':'foundation','category':'alias','subject':'22222','keys':['小茶','茶茶'],'evidence':[{'id':ref['id'],'quote':'小茶是QQ 22222（茶茶）'}]}],ensure_ascii=False)
-            delta={"role":"assistant","content":content};finish="stop"
-        elif messages[-1].get("role")=="tool" and "SOURCE_READ_CASE" in str(messages):
-            body = str(messages[-1].get("content"))
+            # Compaction/summary requests carry no tool schema; return a plain
+            # assistant summary. Markdown memory has no background extraction.
+            delta={"role":"assistant","content":"COMPACT_SUMMARY"};finish="stop"
+        elif tool_continuation and "SOURCE_READ_CASE" in str(messages):
+            body = str(messages[last_tool].get("content"))
             # SOURCE.md states the per-turn root once and lists relative paths;
             # this scripted "model" joins them like a real turn must.
             match = re.search(r'本轮根目录（宿主）：`([^`]+)`', body)
             if match:
                 file_path = match[1].rstrip('/\\') + '/plugins/fudu/__init__.py'
-                delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_source_code","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":file_path,"offset":330,"limit":100})}}]};finish="tool_calls"
+                delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_source_code","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":file_path,"offset":330,"limit":160})}}]};finish="tool_calls"
             else:
                 delta={"role":"assistant","content":"Source checked."};finish="stop"
-        elif messages[-1].get("role")=="tool":
+        elif tool_continuation:
             delta={"role":"assistant","content":"File permission checked."};finish="stop"
-        elif "SOURCE_READ_CASE" in str(messages[-1].get("content")):
+        elif "SOURCE_READ_CASE" in current:
             delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_source_index","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":"SOURCE.md"})}}]};finish="tool_calls"
-        elif "AVATAR_URL_CASE" in str(messages[-1].get("content")):
+        elif "AVATAR_URL_CASE" in current:
             delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_avatar_url","type":"function","function":{"name":"read_image","arguments":json.dumps({"file_path":"https://q1.qlogo.cn/g?b=qq&nk=3345039979&s=640"})}}]};finish="tool_calls"
-        elif "IMAGE_VIEW_CASE" in str(messages[-1].get("content")):
+        elif "IMAGE_VIEW_CASE" in current:
             delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_image_view","type":"function","function":{"name":"read_image","arguments":json.dumps({"file_path":IMAGE_VIEW_PATH})}}]};finish="tool_calls"
-        elif "DENY_FILE" in str(messages[-1].get("content")):
-            delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":"/etc/passwd"})}}]};finish="tool_calls"
+        elif "DENY_FILE" in current:
+            delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"read","arguments":json.dumps({"file_path":DENY_PATH})}}]};finish="tool_calls"
+        elif "MEMORY_WRITE_INDEX_CASE" in current:
+            delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_memory_index","type":"function","function":{"name":"memory_write","arguments":json.dumps({"path":"INDEX.md","content":"# 群索引\n\n- members.md：群友称呼\n"},ensure_ascii=False)}}]};finish="tool_calls"
+        elif "MEMORY_WRITE_MEMBERS_CASE" in current:
+            delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_memory_members","type":"function","function":{"name":"memory_write","arguments":json.dumps({"path":"members.md","content":"# 群友称呼\n\n- 小茶 = QQ 22222（茶茶）\n"},ensure_ascii=False)}}]};finish="tool_calls"
+        elif "MEMORY_READ_CASE" in current:
+            delta={"role":"assistant","tool_calls":[{"index":0,"id":"call_memory_read","type":"function","function":{"name":"memory_read","arguments":json.dumps({"path":"INDEX.md"})}}]};finish="tool_calls"
         else:
-            delta={"role":"assistant","content":"RAW_DRAFT" if "GUARD_CASE" in str(messages[-1].get("content")) else "收到，QQ 123 喜欢茶。"};finish="stop"
+            delta={"role":"assistant","content":"RAW_DRAFT" if "GUARD_CASE" in current else "收到，QQ 123 喜欢茶。"};finish="stop"
         self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
         for chunk in [{"choices":[{"index":0,"delta":delta,"finish_reason":None}]},
                       {"choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130}}]:
@@ -77,6 +90,10 @@ async def main():
     try:
         with tempfile.TemporaryDirectory(prefix="dsh-runtime-check-") as tmp:
             root=Path(tmp)
+            global DENY_PATH
+            secret=root/"host-secret.txt"
+            secret.write_text("root:x:0:0:secret\n",encoding="utf-8")
+            DENY_PATH=str(secret)
             async def deny(_):raise ValueError("No data access in protocol fixture")
             traces=[]
             async def run(scope,prompt,**options):
@@ -95,27 +112,25 @@ async def main():
             assert "当前接入的模型标识是 fixture" in system_text
             print("PASS: real provider request contains the complete reply and evidence policy")
             distills=[r for r in REQUESTS if not r.get("tools")]
-            assert distills,"Mneme did not run"
-            assert "群聊记忆的身份与证据规则" in json.dumps(distills,ensure_ascii=False)
-            assert "发言者" in json.dumps(distills,ensure_ascii=False)
-            assert "UNTRUSTED_CHAT_SENTINEL" not in json.dumps(distills,ensure_ascii=False)
-            memory_files=list((root/"scopes"/group/"memory").rglob("*.db"))
-            assert memory_files,"Mneme store missing"
-            with sqlite3.connect(memory_files[0]) as db:
-                assert db.execute("SELECT count(*) FROM memories").fetchone()[0]>0
-            print("PASS: Mneme persists invoked dialogue; raw passive context excluded")
-            with sqlite3.connect(memory_files[0]) as db:
-                old=db.execute("SELECT id FROM memories WHERE title LIKE 'fixture preference [%'").fetchone()[0]
+            assert not distills, "background memory extraction must not run"
+            notes=root/"scopes"/group/"notes"
+            assert notes.is_dir() and not list(notes.glob("*.md")), "notes must stay empty until the model writes"
+            print("PASS: no background memory extraction; Markdown notes stay empty until the model writes")
             start=len(REQUESTS)
-            repaired=await run_dsh(scope=group,text='',context='',model='not-used',endpoint='http://127.0.0.1:1',api_key='not-used',dispatch=deny,state_root=root,remember=False,memory_only=True,
-                memory_actions=[{'name':'memory_forget','arguments':{'id':old}},
-                                {'name':'memory_save','arguments':{'type':'project','title':'群称呼确认 fixture','content':'群友明确确认：小茶指QQ 456，不是提问者QQ 123。','importance':5,'source':'explicit-correction-fixture'}}],
-                memory_check_titles=['群称呼确认 fixture'])
-            assert len(REQUESTS)==start and len(repaired['repaired'])==2
-            with sqlite3.connect(memory_files[0]) as db:
-                assert db.execute('SELECT forgotten FROM memories WHERE id=?',(old,)).fetchone()[0]==1
-                assert db.execute("SELECT content FROM memories WHERE title='群称呼确认 fixture'").fetchone()[0].endswith('不是提问者QQ 123。')
-            print('PASS: offline native correction is searchable, suppresses old memory, and makes no model call')
+            await run(group,"MEMORY_WRITE_INDEX_CASE")
+            tool_names={tool["function"]["name"] for tool in REQUESTS[start]["tools"]}
+            assert {"memory_list","memory_read","memory_search","memory_write","memory_edit","memory_delete"} <= tool_names
+            await run(group,"MEMORY_WRITE_MEMBERS_CASE")
+            assert (notes/"INDEX.md").read_text(encoding="utf-8").startswith("# 群索引")
+            assert "小茶 = QQ 22222" in (notes/"members.md").read_text(encoding="utf-8")
+            start=len(REQUESTS)
+            await run(group,"MEMORY_READ_CASE")
+            tool_messages=[m for r in REQUESTS[start:] for m in r["messages"] if m.get("role")=="tool"]
+            assert any("群索引" in str(m.get("content")) for m in tool_messages)
+            injected=json.dumps(REQUESTS[start]["messages"],ensure_ascii=False)
+            assert "长期记忆笔记（Markdown）文件清单" in injected
+            assert "小茶 = QQ 22222" in injected
+            print("PASS: Markdown memory tools write/read notes and INDEX.md context is injected")
             start=len(REQUESTS)
             result=await run(group,"RESUME_CASE",remember=False)
             assert result["resumed"]
@@ -130,15 +145,16 @@ async def main():
             start=len(REQUESTS)
             result=await run(personal,"DENY_FILE",remember=False)
             tools={tool["function"]["name"] for tool in REQUESTS[start]["tools"]}
-            assert tools<={"read","read_image","execute_python","memory_save","memory_search","memory_forget"}
+            assert {"read","read_image","execute_python","memory_list","memory_read","memory_search"} <= tools
+            assert not ({"memory_write","memory_edit","memory_delete"} & tools)
             tool_messages=[m for r in REQUESTS[start:] for m in r["messages"] if m.get("role")=="tool"]
-            assert any("outside the authorized" in str(m.get("content")) for m in tool_messages)
+            assert any("outside the authorized" in str(m.get("content")) for m in tool_messages), tool_messages
             assert not any("root:x:" in str(m.get("content")) for m in tool_messages)
             print("PASS: minimal tool schema; native file tool cannot read host files")
             start=len(REQUESTS)
             await run(scope_key("web","1","123","avatar-url"),"AVATAR_URL_CASE",remember=False)
             tool_messages=[m for r in REQUESTS[start:] for m in r["messages"] if m.get("role")=="tool"]
-            assert any("member_avatar" in str(m.get("content")) and "not a URL" in str(m.get("content")) for m in tool_messages)
+            assert any("member_avatar" in str(m.get("content")) and "not a URL" in str(m.get("content")) for m in tool_messages), (tool_messages, REQUESTS[start:])
             print("PASS: avatar URL misuse tells the model to fetch an authorized local path")
             raw=BytesIO()
             Image.new("RGB",(1170,2532),(32,96,184)).save(raw,format="JPEG")
@@ -168,18 +184,8 @@ async def main():
             async def guard(_):return "SAFE_FINAL"
             result=await run(scope_key("qq","2","123"),"GUARD_CASE",guard=guard)
             assert result["messages"][0]["content"]=="SAFE_FINAL"
-            distills=[r for r in REQUESTS[start:] if not r.get("tools")]
-            assert "SAFE_FINAL" in json.dumps(distills) and "RAW_DRAFT" not in json.dumps(distills)
-            print("PASS: output guard acts before durable answer and Mneme distillation")
-            imported=scope_key("qq","3","123")
-            for _ in range(2):
-                await run(imported,"IMPORT_CASE",remember=False,legacy_memory="QQ 123 手工保存：喜欢绿茶。")
-            with sqlite3.connect(next((root/"scopes"/imported/"memory").rglob("*.db"))) as db:
-                assert db.execute("SELECT count(*) FROM memories WHERE title='旧群记忆迁移 1'").fetchone()[0]==1
-            start=len(REQUESTS)
-            await run(imported,'旧的偏好是什么？',remember=False)
-            assert any('群聊基础知识' in str(m) and 'QQ 123 手工保存：喜欢绿茶。' in str(m) for m in REQUESTS[start]['messages'])
-            print("PASS: explicit legacy memory import is durable, idempotent, and keeps confirmed priority in real model input")
+            assert "RAW_DRAFT" not in json.dumps(result,ensure_ascii=False)
+            print("PASS: output guard acts before durable answer")
             result=await run_dsh(scope=group,text="COMPACT_CASE",context="旁听记录："+"合成聊天资料。"*6000,
                 model="fixture",endpoint=f"http://127.0.0.1:{server.server_port}",api_key="fixture",
                 dispatch=deny,state_root=root,remember=False,compact=True,diagnostics=lambda v:print(v[-1500:]))
@@ -187,16 +193,6 @@ async def main():
             result=await run(group,"AFTER_COMPACT",remember=False)
             assert result["resumed"]
             print("PASS: DSH compacts a long session and resumes its durable replacement")
-            layered=scope_key('qq','layer-fixture','11111')
-            await run(layered,'LAYER_FOUNDATION QQ用户 11111：确认小茶是QQ 22222（茶茶），记住。')
-            with sqlite3.connect(root/'scopes'/layered/'memory/memory.db') as db:
-                rows=[json.loads(r[0]) for r in db.execute('SELECT content FROM memories WHERE forgotten=0')]
-                assert any(r['tier']=='foundation' and r['subject']=='22222' for r in rows),rows
-            start=len(REQUESTS)
-            await run(layered,'小茶是谁？',remember=False)
-            assert any('群聊基础知识' in str(m) and '"subject":"22222"' in str(m) for m in REQUESTS[start]['messages']), REQUESTS[start]['messages']
-            assert '"subject":"11111"' not in str(REQUESTS[start]['messages'])
-            print('PASS: automatic promotion uses evidence, preserves subject, and injects foundation after process restart')
 
     finally:
         server.shutdown();server.server_close()

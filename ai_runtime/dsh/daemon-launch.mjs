@@ -25,7 +25,6 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DSH_BIN = join(HERE, 'node_modules/@deepseek-ai/dsh/lib/bin.js');
 const BRIDGE = join(HERE, 'daemon-bridge.mjs');
-const MNEME = join(HERE, 'mneme.mjs');
 
 export const DEFAULT_OPENAI_MODEL = 'gpt-6.2-sol';
 export const DEFAULT_DEEPSEEK_MODEL = 'deepseek-flash';
@@ -390,27 +389,6 @@ function main() {
       insert: [
         // `fs` comes from the web profile's sandboxed backend; mounting
         // `dsh-fs-local` as well would register the service twice.
-        {
-          id: 'mneme',
-          name: MNEME,
-          config: {
-            memoryDir: MEMORY,
-            strictScope: true,
-            autoDream: false,
-            autoInject: false,
-            autoSummarize: true,
-            lightMode: true,
-            entityExtractionEnabled: false,
-            externalApiEnabled: false,
-            ...(config.auxApiKey && config.auxProvider && config.auxModel
-              ? {
-                  summarizeProvider: config.auxProvider,
-                  summarizeModel: config.auxModel,
-                  summarizeReasoningEffort: 'off',
-                }
-              : {}),
-          },
-        },
         {
           id: 'csbot-daemon-bridge',
           name: BRIDGE,

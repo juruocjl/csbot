@@ -80,7 +80,7 @@ CORE_MARKERS = (
     "先回答对方真正关心的事。",
     "资料与权限：",
     "不要声称做过未完成的事。",
-    "记忆由 Mneme 管理。",
+    "长期记忆以 Markdown 笔记保存在当前会话的 `notes/` 目录",
     "当用户要求画插画、表情包、场景图、头像二创或改图合成",
     DRIFT_RULE,
 )
@@ -90,9 +90,10 @@ CORE_MARKERS = (
 # sentence now describes the full Git HEAD export instead of a 15-file allowlist
 # (2026-12-06), so the pin moved with that reviewed change.  It moved again for
 # the QQ plain-text rule plus the get/generate → send_image decoupling, for
-# the render_html_image (HTML → PNG long image) rule, and for the asynchronous
-# report_issue maintainer-report guidance.
-FISH_PROMPT_SHA256 = "8da74ca937184c18da248a502c529d0d2acb97775dfa2d3385e26d7e8e5c9f90"
+# the render_html_image (HTML → PNG long image) rule, for the asynchronous
+# report_issue maintainer-report guidance, and for the Markdown memory notes
+# prompt that replaced the old Mneme rules.
+FISH_PROMPT_SHA256 = "fad0300df166d736586eb5164a333367728cf2c315dfb5b4051f67f31bf95daa"
 
 
 class AliasTest(unittest.TestCase):
@@ -230,7 +231,7 @@ class PromptTest(unittest.TestCase):
         self.assertNotIn("说教", dragon)
         self.assertIn("不顺便揽任务或习惯性追问", dragon)
         # Surgical removal leaves these exact sentences behind; nothing else in
-        # the facts/privacy/verification/tools/Mneme/image rules changes.
+        # the facts/privacy/verification/tools/memory/image rules changes.
         self.assertIn("幽默的重点是理解反差、言外之意和共同知识。", dragon)
         self.assertIn(
             "回答实际问题，不顺便揽任务或习惯性追问；可以自然说“我查一下”，没查过不说查过。",

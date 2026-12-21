@@ -157,7 +157,7 @@ print(csdata.call('point_history', uid='这里填明确的QQ号', since=0, limit
 | `points` | id、uid（纯QQ）、timestamp、point、point_type；服务端从完整 group_群号_QQ 会话键精确限定本群，0常规/1奖励；常规point=0是惩罚触发事件。 |
 | `election_state` | key、value；仅上文3个本群状态键，不能读取完整local_storage。 |
 
-例如指定区间累计：`csdata.query('SELECT uid,SUM(point) AS total FROM points WHERE point_type=1 AND timestamp>=:start AND timestamp<:end GROUP BY uid', {'start': 起始Unix秒, 'end': 结束Unix秒})`。SQL与模板同样按群隔离。当前昵称、点数、管理员和规则均可能变化，重新查询后回答，不作为永不过期的长期事实写入Mneme。
+例如指定区间累计：`csdata.query('SELECT uid,SUM(point) AS total FROM points WHERE point_type=1 AND timestamp>=:start AND timestamp<:end GROUP BY uid', {'start': 起始Unix秒, 'end': 结束Unix秒})`。SQL与模板同样按群隔离。当前昵称、点数、管理员和规则均可能变化，重新查询后回答，不作为永不过期的长期事实写入长期记忆笔记。
 
 ## 群文件下载与合并转发阅读
 

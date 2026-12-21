@@ -488,7 +488,7 @@ async def _daemon_failure(port: int) -> tuple[str, list[str], list[dict]]:
                     dispatch_rpc=_unexpected_rpc, report_usage=_usage, usage_events=[],
                     fallback_state={"event": None, "active": False}, breaker=None,
                     route_mode="primary", route_decision=None, probe_lease=None,
-                    memory_scope_workspace="", read_only_memory=False,
+                    notes_dir=workspace / "notes", read_only_memory=False,
                     diagnostics=diagnostics.append, api_key=OPENAI_KEY,
                     effective_api_key=OPENAI_KEY, original_model=PRIMARY_MODEL,
                     model_endpoint=f"http://127.0.0.1:{port}",
@@ -806,49 +806,46 @@ async def main() -> None:
                        for call in chat), [call["body"] for call in chat]
             passed("mid-turn fallback refuses generate_image but still reads and sends images")
 
-            # 5) Cross-scope memory isolation + read-only birthday borrowing.
+            # 5) Cross-scope Markdown memory isolation + read-only birthday borrowing.
             group_scope = scope_key("qq", GROUP_ID, "")
-            group_workspace = state_dir / "scopes" / group_scope / "workspace"
-            group_workspace.mkdir(parents=True, exist_ok=True)
-            token = token_file.read_text(encoding="utf-8").strip()
-            saved = _memory_action(bridge_port, token, {
-                "scope": group_scope, "sessionId": "csbot-mem-group",
-                "workspace": str(group_workspace), "title": f"QQ群 {GROUP_ID}",
-                "actions": [{"name": "memory_save", "arguments": {
-                    "type": "project", "title": "暗号种子", "content": "群A的暗号是 BLUEWHALE", "importance": 3}}],
-            })
-            assert saved.get("ok") is True and saved.get("repaired") == 1, saved
-            import sqlite3 as _sqlite
-            _conn = _sqlite.connect(home / "memory" / "memory.db")
-            _rows = _conn.execute("SELECT workspace_scope, workspace_scope_source FROM memories").fetchall()
-            _conn.close()
-            passed("offline /memory/actions saves group memory through the native tool")
-
-            # A personal (web) conversation must not see the group's memory.
+            group_notes = state_dir / "scopes" / group_scope / "notes"
             OPENAI.reset([
-                ("tool", "memory_search", {"query": "BLUEWHALE", "mode": "keyword", "limit": 20}),
+                ("tool", "memory_write", {
+                    "path": "INDEX.md", "content": "# 群A记忆索引\n\n- members.md：群友暗号\n"}),
+                ("tool", "memory_write", {
+                    "path": "members.md", "content": "# 群友称呼\n\n- 暗号种子：群A的暗号是 BLUEWHALE\n"}),
+                ("text", "已记住暗号"),
+            ])
+            DEEPSEEK.reset([])
+            result = await run(group_scope, "记住暗号", remember=True)
+            assert result["reason"]["kind"] == "completed", result["reason"]
+            assert (group_notes / "INDEX.md").is_file(), list(group_notes.glob("*"))
+            assert "BLUEWHALE" in (group_notes / "members.md").read_text(encoding="utf-8")
+            passed("daemon memory_write stores per-scope Markdown notes atomically")
+
+            # A personal (web) conversation must not see the group's notes.
+            OPENAI.reset([
+                ("tool", "memory_search", {"query": "BLUEWHALE"}),
                 ("text", "个人侧检索完成"),
             ])
             result = await run("d" * 64, "检索记忆", remember=True)
             personal = _tool_result_text(result)
-            assert "蓝鲸" not in personal and "暗号种子" not in personal, personal[:900]
-            passed("a different scope cannot retrieve the group's memory")
+            assert "蓝鲸" not in personal and "BLUEWHALE" not in personal, personal[:900]
+            passed("a different scope cannot retrieve the group's Markdown notes")
 
-            # The birthday channel borrows the group memory read-only, but must
-            # still read this turn's own SOURCE.md. The group workspace starts
-            # without one, so the runner has to fill the gap.
-            assert not (group_workspace / "SOURCE.md").exists()
+            # The birthday channel reads the group's notes read-only with its own
+            # workspace (DATA.md / SOURCE.md), and mutating memory tools stay off.
             OPENAI.reset([
                 ("tool", "read", {"file_path": "SOURCE.md"}),
-                ("tool", "memory_search", {"query": "BLUEWHALE", "mode": "keyword", "limit": 20}),
-                ("tool", "memory_save", {"title": "生日不该写入", "content": "不应保存", "tier": "episode"}),
+                ("tool", "memory_search", {"query": "BLUEWHALE"}),
+                ("tool", "memory_write", {"path": "birthday.md", "content": "不应保存"}),
                 ("text", "生日祝福完成"),
             ])
             result = await run_dsh(
                 scope="e" * 64, text="写生日祝福", context="只读记忆", model=PRIMARY_MODEL,
                 endpoint=f"http://127.0.0.1:{openai_port}", api_key=OPENAI_KEY,
                 dispatch=_deny_rpc, remember=False, state_root=state_dir,
-                memory_source_dir=state_dir / "scopes" / group_scope / "memory",
+                memory_source_dir=group_notes,
                 read_only_memory=True,
             )
             birthday = _tool_result_text(result)
@@ -856,24 +853,9 @@ async def main() -> None:
             assert "SOURCE.md" in birthday, birthday[:1400]
             assert "暗号种子" in birthday, birthday[:1400]
             assert "not enabled" in birthday, birthday[:1400]
-            assert (group_workspace / "DATA.md").is_file()
-            assert (group_workspace / "SOURCE.md").is_file()
-            passed("birthday read-only turn reads its own SOURCE.md, sees group memory, and cannot save")
-
-            # Every row written by the daemon must be explicitly workspace-scoped.
-            import sqlite3
-            connection = sqlite3.connect(home / "memory" / "memory.db")
-            try:
-                rows = connection.execute(
-                    "SELECT workspace_scope, workspace_scope_source FROM memories WHERE title LIKE '%暗号种子%'"
-                ).fetchall()
-            finally:
-                connection.close()
-            assert rows, "saved group memory not found in the unified database"
-            expected = os.path.normcase(str(group_workspace.resolve()))
-            assert all(os.path.normcase(str(scope)) == expected for scope, _ in rows), rows
-            assert all(source == "explicit" for _, source in rows), rows
-            passed("unified Mneme rows carry an explicit canonical workspace_scope")
+            assert not (group_notes / "birthday.md").exists()
+            assert (state_dir / "scopes" / ("e" * 64) / "workspace" / "SOURCE.md").is_file()
+            passed("birthday read-only turn reads its own SOURCE.md, sees group notes, and cannot write")
 
             # 6) WebUI gateway write classifier (pure JS, no browser needed).
             node_check = (
@@ -886,7 +868,7 @@ async def main() -> None:
                 "[{namespace:'session',method:'follow'},false],"
                 "[{namespace:'workspace',method:'follow'},false],"
                 "[{namespace:'session',method:'list'},false],"
-                "[{namespace:'mneme',method:'search'},false]];"
+                "[{namespace:'memory',method:'search'},false]];"
                 "const bad=cases.filter(([request,expected])=>isWebWriteRequest(request)!==expected);"
                 "if(bad.length){console.error(JSON.stringify(bad));process.exit(1)}"
                 "console.log('gateway-classifier-ok')"
@@ -985,38 +967,30 @@ async def main() -> None:
             assert SANDBOX_CODES == ["print('step-2')", "print('step-3')"], SANDBOX_CODES
             bodies = [json.dumps(call["body"], ensure_ascii=False) for call in OPENAI.calls]
             assert len(bodies) >= 4, len(bodies)
-            foundation_counts = [body.count("群聊基础知识（资料") for body in bodies]
-            assert max(foundation_counts) <= 1, foundation_counts
+            memory_counts = [body.count("长期记忆笔记（Markdown）文件清单") for body in bodies]
+            assert max(memory_counts) <= 1, memory_counts
             runtime_counts = [body.count("Current runtime context.") for body in bodies]
             assert max(runtime_counts) <= 1, runtime_counts
             assert all("本轮可引用证据：" not in body for body in bodies), bodies[-1][-1200:]
-            passed("a multi-step turn keeps one memory context and never re-injects the evidence index")
+            passed("a multi-step turn keeps one memory context and never re-injects a growing evidence index")
 
-            # The strict evidence rule still accepts a verbatim quote without the
-            # (per-step unstable) evidence id, and binds the real source.
+            # The model writes Markdown notes directly; INDEX.md and topic notes
+            # round-trip through the per-turn tools without a SQLite store.
+            notes = state_dir / "scopes" / ("9" * 64) / "notes"
             OPENAI.reset([
-                ("tool", "memory_save", {
-                    "title": "别名逐字证据", "content": "小茶是QQ 22222（茶茶）",
-                    "tier": "foundation", "category": "alias", "subject": "22222",
-                    "keys": ["小茶", "茶茶"], "evidence": [{"quote": "小茶是QQ 22222（茶茶）"}],
-                }),
+                ("tool", "memory_write", {
+                    "path": "INDEX.md", "content": "# 群索引\n\n- members.md：群友称呼\n"}),
+                ("tool", "memory_write", {
+                    "path": "members.md", "content": "# 群友称呼\n\n- 小茶 = QQ 22222（茶茶）\n"}),
                 ("text", "已记住"),
             ])
-            DEEPSEEK.reset([("text", '{"approved":true}')])
+            DEEPSEEK.reset([])
             result = await run("9" * 64, "记住：小茶是QQ 22222（茶茶）", remember=True)
             assert result["reason"]["kind"] == "completed", result["reason"]
-            saved_text = _tool_result_text(result)
-            assert "memory created" in saved_text or "memory merged" in saved_text, saved_text[:1200]
-            assert '"isError": true' not in saved_text, saved_text[:1200]
-            connection = sqlite3.connect(home / "memory" / "memory.db")
-            try:
-                saved_rows = connection.execute(
-                    "SELECT content FROM memories WHERE content LIKE '%小茶是QQ 22222%'").fetchall()
-            finally:
-                connection.close()
-            assert saved_rows, "a quote-only evidence reference was not persisted"
-            assert any('"id":"request:' in row[0] for row in saved_rows), saved_rows[0][0][:800]
-            passed("memory_save accepts a quote-only evidence reference and binds the real turn source")
+            assert (notes / "INDEX.md").read_text(encoding="utf-8").startswith("# 群索引")
+            assert "小茶 = QQ 22222" in (notes / "members.md").read_text(encoding="utf-8")
+            assert not (home / "memory" / "memory.db").exists()
+            passed("memory_write persists Markdown notes and INDEX.md per scope")
 
             # 10) A WebUI tab browsing the group session promotes that session into
             # a resident agent. The managed turn must reuse the live agent instead
@@ -1142,20 +1116,6 @@ async def main() -> None:
             openai_server.server_close()
             deepseek_server.shutdown()
             deepseek_server.server_close()
-
-
-def _memory_action(port: int, token: str, payload: dict) -> dict:
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}/memory/actions",
-        data=json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raise AssertionError(f"memory action failed: HTTP {exc.code} {exc.read().decode(errors='replace')}") from None
 
 
 if __name__ == "__main__":

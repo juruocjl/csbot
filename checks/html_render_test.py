@@ -731,7 +731,7 @@ console.log('html-render-helpers-ok');
         self.assertIn("allow.add('render_html_image')", daemon)
         self.assertIn("allow.has('render_html_image')", bridge)
         self.assertIn("turn.htmlRenderCount", daemon)
-        self.assertIn("CSBOT_HTML_RENDER_ENABLED!=='0' && !req.memoryOnly", bridge)
+        self.assertIn("CSBOT_HTML_RENDER_ENABLED!=='0')allow.add('render_html_image')", bridge)
 
 
 if __name__ == "__main__":

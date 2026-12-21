@@ -3381,43 +3381,192 @@ class AIAskResponse(BaseModel):
 
 
 class AIMemoryQuery(BaseModel):
-    tier: str = Field('', max_length=20)
-    category: str = Field('', max_length=20)
     scope: str = Field(..., min_length=64, max_length=64)
     query: str = Field('', max_length=200)
-    kind: str = Field('', max_length=80)
-    archived: bool = False
-    cursor: str | None = Field(None, max_length=600)
 
 class AIMemoryDetailQuery(BaseModel):
     scope: str = Field(..., min_length=64, max_length=64)
-    id: str = Field(..., min_length=1, max_length=128)
+    name: str = Field('', max_length=128)
+    id: str = Field('', max_length=128)
 
-def _read_ai_memory(info, action, **kwargs):
-    from ai_runtime import memory_browser
+class AIMemorySaveBody(BaseModel):
+    scope: str = Field(..., min_length=64, max_length=64)
+    name: str = Field(..., max_length=128)
+    content: str = Field('', max_length=70000)
+
+class AIMemoryDeleteBody(BaseModel):
+    scope: str = Field(..., min_length=64, max_length=64)
+    name: str = Field(..., max_length=128)
+
+class AIMemoryLearnBody(BaseModel):
+    scope: str = Field(..., min_length=64, max_length=64)
+    instruction: str = Field('', max_length=20000)
+    file: str = Field('', max_length=128)
+
+def _ai_memory_identity(info):
     from ai_runtime.store import state_store
     if not info.user_id or not info.group_id:
         raise HTTPException(401, '未绑定 QQ 或群')
-    try:
-        return getattr(memory_browser, action)(state_store(), info.group_id, info.user_id, **kwargs)
-    except PermissionError:
-        raise HTTPException(404, '记忆不存在或无权查看') from None
-    except ValueError:
-        raise HTTPException(400, '无效的记忆筛选条件') from None
-    except memory_browser.MemoryUnavailable:
-        raise HTTPException(503, '记忆暂时无法读取，请稍后重试') from None
+    return state_store(), info.group_id, info.user_id
+
+def _memory_http_error(exc):
+    from ai_runtime import memory_browser
+    if isinstance(exc, PermissionError):
+        return HTTPException(404, '记忆不存在或无权查看')
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(404, '记忆笔记不存在')
+    if isinstance(exc, ValueError):
+        return HTTPException(400, str(exc) or '无效的记忆操作')
+    if isinstance(exc, memory_browser.MemoryUnavailable):
+        return HTTPException(503, '记忆暂时无法读取，请稍后重试')
+    return None
+
+def _is_group_memory_scope(info, scope):
+    from ai_runtime.runner import scope_key
+    return scope == scope_key('qq', info.group_id, info.user_id)
 
 @app.post('/api/ai/memory/scopes', summary='可浏览的群记忆与本人个人记忆')
 def ai_memory_scopes(info: AuthSession=Depends(get_current_user)):
-    return _read_ai_memory(info, 'scopes')
+    from ai_runtime import memory_browser
+    store, gid, uid = _ai_memory_identity(info)
+    try:
+        data = memory_browser.scopes(store, gid, uid)
+    except ValueError as exc:
+        raise _memory_http_error(exc) or HTTPException(400, '无效的身份') from None
+    except memory_browser.MemoryUnavailable as exc:
+        raise _memory_http_error(exc) from None
+    admin = is_admin_user(info)
+    for scope in data['scopes']:
+        scope['canDirectEdit'] = True if scope.get('kind') == 'personal' else admin
+    data['isAdmin'] = admin
+    return data
 
-@app.post('/api/ai/memory/list', summary='只读浏览 Mneme 记忆')
+@app.post('/api/ai/memory/list', summary='浏览 Markdown 记忆笔记')
 def ai_memory_list(body: AIMemoryQuery, info: AuthSession=Depends(get_current_user)):
-    return _read_ai_memory(info, 'browse', **body.model_dump())
+    from ai_runtime import memory_browser
+    store, gid, uid = _ai_memory_identity(info)
+    try:
+        return memory_browser.list_notes(store, gid, uid, body.scope, query=body.query)
+    except (PermissionError, FileNotFoundError, ValueError,
+            memory_browser.MemoryUnavailable) as exc:
+        raise _memory_http_error(exc) from None
 
-@app.post('/api/ai/memory/detail', summary='只读 Mneme 记忆详情')
+@app.post('/api/ai/memory/detail', summary='读取 Markdown 记忆笔记')
 def ai_memory_detail(body: AIMemoryDetailQuery, info: AuthSession=Depends(get_current_user)):
-    return _read_ai_memory(info, 'detail', scope=body.scope, memory_id=body.id)
+    from ai_runtime import memory_browser
+    store, gid, uid = _ai_memory_identity(info)
+    name = body.name or body.id
+    if not name:
+        raise HTTPException(400, '缺少记忆笔记文件名')
+    try:
+        return memory_browser.read_note(store, gid, uid, body.scope, name)
+    except (PermissionError, FileNotFoundError, ValueError,
+            memory_browser.MemoryUnavailable) as exc:
+        raise _memory_http_error(exc) from None
+
+@app.post('/api/ai/memory/save', summary='保存 Markdown 记忆笔记')
+async def ai_memory_save(body: AIMemorySaveBody, info: AuthSession=Depends(get_current_user)):
+    from ai_runtime import memory_browser
+    from ai_runtime.service import LOCKS
+    store, gid, uid = _ai_memory_identity(info)
+    try:
+        memory_browser.authorize(store, gid, uid, body.scope)
+    except PermissionError as exc:
+        raise _memory_http_error(exc) from None
+    if _is_group_memory_scope(info, body.scope) and not is_admin_user(info):
+        raise HTTPException(403, '仅管理员可直接编辑群笔记，请使用「提交学习记忆」由 AI 判断采纳')
+    lock = LOCKS.setdefault(body.scope, asyncio.Lock())
+    try:
+        async with lock:
+            return await asyncio.to_thread(
+                memory_browser.save_note, store, gid, uid, body.scope, body.name, body.content)
+    except (PermissionError, FileNotFoundError, ValueError,
+            memory_browser.MemoryUnavailable) as exc:
+        raise _memory_http_error(exc) from None
+
+@app.post('/api/ai/memory/delete', summary='删除 Markdown 记忆笔记')
+async def ai_memory_delete(body: AIMemoryDeleteBody, info: AuthSession=Depends(get_current_user)):
+    from ai_runtime import memory_browser
+    from ai_runtime.service import LOCKS
+    store, gid, uid = _ai_memory_identity(info)
+    try:
+        memory_browser.authorize(store, gid, uid, body.scope)
+    except PermissionError as exc:
+        raise _memory_http_error(exc) from None
+    if _is_group_memory_scope(info, body.scope) and not is_admin_user(info):
+        raise HTTPException(403, '仅管理员可直接编辑群笔记，请使用「提交学习记忆」由 AI 判断采纳')
+    lock = LOCKS.setdefault(body.scope, asyncio.Lock())
+    try:
+        async with lock:
+            return await asyncio.to_thread(
+                memory_browser.delete_note, store, gid, uid, body.scope, body.name)
+    except (PermissionError, FileNotFoundError, ValueError,
+            memory_browser.MemoryUnavailable) as exc:
+        raise _memory_http_error(exc) from None
+
+def _memory_extra_context(info, scope, instruction_file, is_admin):
+    group_scope = _is_group_memory_scope(info, scope)
+    scope_label = '本群共享记忆' if group_scope else '个人会话记忆'
+    file_label = instruction_file or '未指定'
+    return (
+        '【/ai-memory 网页学习记忆请求】\n'
+        '- 请求性质：学习/修改长期记忆（不一定采纳）\n'
+        f'- 记忆范围：{scope_label}\n'
+        f'- 提交者 QQ：{info.user_id}\n'
+        f'- 是否来自管理员（SUPERUSER）：{"是" if is_admin else "否"}\n'
+        f'- 当前查看文件：{file_label}\n'
+        '处理原则：把这当成一轮正常对话来认真处理。先结合 INDEX.md、现有笔记与必要时的群聊/业务库查证判断该内容是否属实、合理、值得长期记住。'
+        '如果来自普通成员且存在明显编造、玩笑、恶意篡改或与既有事实冲突，可以拒绝或仅采纳核实部分；'
+        '如果来自管理员且意图明确，通常可直接采纳并妥善整理归档。'
+        '采纳时直接调用 memory_edit / memory_write / memory_delete 更新对应 .md 与 INDEX.md，最后简明回复处理结果（改了什么或为何不采纳）。'
+    )
+
+async def _run_memory_ai_learn(chat_id: str, uid: str, sid: str, instruction: str,
+                               channel: str, scope: str, extra_context: str) -> None:
+    try:
+        await ai_ask_main(uid, sid, None, instruction, chat_id=chat_id, channel=channel,
+                          scope_override=scope, extra_context=extra_context)
+    except Exception as e:
+        logger.exception("memory ai learn failed")
+        from ai_runtime.store import state_store
+        state_store().execute("UPDATE runs SET status='interrupted',error=? WHERE id=? AND status IN ('queued','running')",
+                              (type(e).__name__, chat_id))
+        await db_ai.insert_chat_record(chat_id, "assistant", "这次没能完成，请稍后重试。", None, None, True)
+
+@app.post('/api/ai/memory/learn', response_model=AIAskResponse,
+          summary='提交学习/修改记忆请求，由 AI 自主判断是否采纳')
+async def ai_memory_learn(body: AIMemoryLearnBody, info: AuthSession=Depends(get_current_user)):
+    from ai_runtime import memory_browser
+    from ai_runtime.service import register
+    store, gid, uid = _ai_memory_identity(info)
+    try:
+        memory_browser.authorize(store, gid, uid, body.scope)
+    except PermissionError as exc:
+        raise _memory_http_error(exc) from None
+    instruction = body.instruction.strip()
+    if not instruction:
+        raise HTTPException(400, '学习记忆内容不能为空')
+    if len(instruction.encode('utf-8')) > 8000:
+        raise HTTPException(400, '学习记忆内容不能超过 8000 字节')
+    instruction_file = (body.file or '').strip()
+    if instruction_file:
+        try:
+            memory_browser.validate_note_name(instruction_file)
+        except ValueError as exc:
+            raise _memory_http_error(exc) from None
+    admin = is_admin_user(info)
+    group_scope = _is_group_memory_scope(info, body.scope)
+    run_channel = 'memory' if group_scope else 'web'
+    extra_context = _memory_extra_context(info, body.scope, instruction_file, admin)
+    chat_id = str(uuid.uuid4())
+    sid = f"group_{gid}_{uid}"
+    try:
+        register(chat_id, gid, uid, instruction, run_channel, scope_override=body.scope)
+    except ValueError as exc:
+        raise HTTPException(429, str(exc)) from None
+    asyncio.create_task(_run_memory_ai_learn(
+        chat_id, uid, sid, instruction, run_channel, body.scope, extra_context))
+    return AIAskResponse(chatId=chat_id)
 
 
 @app.post("/api/ai/conversations", summary="有权限查看的AI对话列表")
