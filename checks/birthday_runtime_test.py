@@ -210,6 +210,20 @@ class RunnerEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((root / 'state' / 'scopes' / scope / 'memory').exists())
 
 
+class LogCapture:
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def warning(self, message, *args, **kwargs) -> None:
+        self.warnings.append(str(message))
+
+    def error(self, message, *args, **kwargs) -> None:
+        return None
+
+    def info(self, message, *args, **kwargs) -> None:
+        return None
+
+
 def _load_plugin() -> dict:
     source = (PLUGIN / '__init__.py').read_text(encoding='utf-8')
     tree = ast.parse(source)
@@ -217,7 +231,8 @@ def _load_plugin() -> dict:
         'now_shanghai', '_background_disabled', '_group_members', '_trackable_members',
         '_display_name', '_fetch_profile_birthday', '_store_profile_birthday',
         'refresh_group_index', 'group_birthdays', '_generate_wish', 'pregen_birthdays',
-        '_send_notice', 'dispatch_birthdays_for_date', '_is_superuser', '_parse_target',
+        '_notice_failure_summary', '_send_notice', 'dispatch_birthdays_for_date',
+        '_is_superuser', '_parse_target',
         '_text_args', 'describe_birthday', '_drop_legacy_override',
         'migrate_legacy_birthday_overrides', 'set_birthday_for', 'birthday_overview',
         'sync_birthdays', 'send_test_wish', '_run_startup_birthday_sync',
@@ -259,14 +274,13 @@ def _load_plugin() -> dict:
     state_dir = tempfile.mkdtemp(prefix='csbot-birthday-state-')
     store = StateStore(Path(state_dir) / 'state.sqlite3')
     ai_ask = AsyncMock(return_value='生日快乐呀。')
+    log = LogCapture()
     ns = {
         'asyncio': asyncio, 'os': os, 're': re, 'time': time, 'uuid': __import__('uuid'),
         'date': date, 'datetime': __import__('datetime').datetime,
         'timedelta': __import__('datetime').timedelta,
         'ZoneInfo': __import__('zoneinfo').ZoneInfo,
-        'logger': SimpleNamespace(warning=lambda *a, **k: None,
-                                  error=lambda *a, **k: None,
-                                  info=lambda *a, **k: None),
+        'logger': log,
         'config': SimpleNamespace(
             cs_group_list=[GID], cs_birthday_enabled=True,
             cs_birthday_self_cooldown_seconds=86400,
@@ -301,6 +315,7 @@ def _load_plugin() -> dict:
     ns['_superuser'] = superuser
     ns['_ask'] = ai_ask
     ns['_state_dir'] = state_dir
+    ns['_logger'] = log
     return ns
 
 
@@ -389,8 +404,10 @@ class BirthdayScheduleTest(unittest.IsolatedAsyncioTestCase):
         notices = bot.notices()
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0]['group_id'], GID)
-        self.assertEqual(notices[0]['pinned'], 0)
-        self.assertEqual(notices[0]['confirm_required'], 0)
+        # LLBot validates these flags as boolean-or-string, never as integers.
+        for flag in ('pinned', 'confirm_required', 'is_show_edit_card'):
+            self.assertIs(notices[0][flag], False)
+        self.assertNotIn('tip_window_type', notices[0])
         self.assertEqual(notices[0]['content'], '明 生日快乐呀。')
         wish = self.ns['_store'].get_birthday_wish(GID, '1001', 2026)
         self.assertEqual((wish['status'], wish['delivered_via']), ('sent', 'group_notice'))
@@ -443,6 +460,29 @@ class BirthdayScheduleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.group_messages[0][0], int(GID))
         wish = self.ns['_store'].get_birthday_wish(GID, '1001', 2026)
         self.assertEqual(wish['delivered_via'], 'group_msg_fallback')
+        warnings = self.ns['_logger'].warnings
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(GID, warnings[0])
+        self.assertIn('ActionFailed', warnings[0])
+
+    async def test_fallback_warning_keeps_retcode_without_secrets(self) -> None:
+        failure = ActionFailed('OneBot V11')
+        failure.info = {
+            'retcode': 1200,
+            'message': 'send failed token=top-secret Authorization: Bearer abc123',
+        }
+        bot = MockBot([dict(MEMBER_1001)], PROFILES, notice_error=failure)
+        sent = await self.ns['dispatch_birthdays_for_date'](bot, date(2026, 7, 10))
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(bot.group_messages), 1)
+        warnings = self.ns['_logger'].warnings
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(GID, warnings[0])
+        self.assertIn('ActionFailed', warnings[0])
+        self.assertIn('retcode=1200', warnings[0])
+        self.assertIn('reason=send failed', warnings[0])
+        self.assertNotIn('top-secret', warnings[0])
+        self.assertNotIn('abc123', warnings[0])
 
     async def test_guard_placeholder_blocks_notice_and_marks_failed(self) -> None:
         bot = MockBot([dict(MEMBER_1001)], PROFILES)

@@ -513,9 +513,15 @@ async def setcard_function(bot: Bot, message: GroupMessageEvent, args: Message =
     if not admin:
         await setcard.finish("只有管理员可以设置昵称")
     text = args.extract_plain_text().strip()
+    setuid: Optional[str] = None
     for seg in args:
         if seg.type == "at":
-            setuid = seg.data["qq"]
+            qq = str(seg.data.get("qq", "")).strip()
+            if qq and qq != "all" and qq.isdigit():
+                setuid = qq
+    if setuid is None:
+        await setcard.finish("请@要设置昵称的群成员，用法：/设置昵称 @成员 新昵称")
+        return
     if len(text.encode('utf-8')) > 60:
         await setcard.finish("昵称过长")
     async with card_lock:

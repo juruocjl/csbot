@@ -291,6 +291,31 @@ async def pregen_birthdays(bot, target_date: date | None = None) -> int:
         return drafted
 
 
+def _notice_failure_summary(exc: Exception) -> str:
+    """Return a short, secret-free summary of a failed notice API call."""
+    parts = [type(exc).__name__]
+    info = getattr(exc, "info", None)
+    if isinstance(info, dict):
+        retcode = info.get("retcode")
+        if retcode is not None:
+            parts.append(f"retcode={retcode}")
+        for key in ("wording", "message", "msg"):
+            value = info.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            reason = value.replace("\r", " ").replace("\n", " ").strip()
+            reason = re.sub(
+                r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization|cookie)\b"
+                r"(\s*[=:]\s*|\s+)(?:Bearer\s+)?[^\s,;]+",
+                r"\1=***",
+                reason,
+            )
+            reason = re.sub(r"(?i)\bBearer\s+[^\s,;]+", "Bearer ***", reason)
+            parts.append(f"reason={reason[:120]}")
+            break
+    return " ".join(parts)
+
+
 async def _send_notice(bot, gid: str, uid: str, text: str) -> str:
     """Publish a plain-text group notice, falling back to an @ message."""
     try:
@@ -298,13 +323,16 @@ async def _send_notice(bot, gid: str, uid: str, text: str) -> str:
             "_send_group_notice",
             group_id=str(gid),
             content=text,
-            pinned=0,
-            confirm_required=0,
-            is_show_edit_card=0,
-            tip_window_type=0,
+            pinned=False,
+            confirm_required=False,
+            is_show_edit_card=False,
         )
         return "group_notice"
-    except ActionFailed:
+    except ActionFailed as exc:
+        logger.warning(
+            f"群 {gid} 生日群公告发送失败，降级为普通@消息: "
+            f"{_notice_failure_summary(exc)}"
+        )
         await bot.send_group_msg(
             group_id=int(gid), message=MessageSegment.at(uid) + "\n" + text
         )
