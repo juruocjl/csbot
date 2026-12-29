@@ -1,5 +1,5 @@
 from ai_runtime.image_archive import image_segment
-from nonebot import get_plugin_config
+from nonebot import get_plugin_config, get_driver
 from nonebot.plugin import PluginMetadata
 from nonebot.adapters.onebot.v11 import Message, MessageEvent, MessageSegment, GroupMessageEvent
 from nonebot.adapters import Bot
@@ -1091,15 +1091,45 @@ ai_persona = on_command("ai人设", aliases={"切换人设"}, rule=_human_group,
 
 
 
+def _ai_command_prefixes() -> tuple[str, ...]:
+    """当前生效的命令前缀：NoneBot COMMAND_START 与 memes 覆盖前缀取并集。"""
+    try:
+        driver_config = get_driver().config
+    except Exception:
+        return ("/",)
+    prefixes: list[str] = []
+    for attr in ("command_start", "memes_command_prefixes"):
+        values = getattr(driver_config, attr, None)
+        if values is None:
+            continue
+        try:
+            prefixes.extend(str(prefix) for prefix in values if str(prefix))
+        except TypeError:
+            continue
+    return tuple(dict.fromkeys(prefixes))
+
+
+def _starts_with_command(text: str) -> bool:
+    """消息是否以命令前缀开头；单独的前缀（如 ``/``）不算命令。"""
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    for prefix in _ai_command_prefixes():
+        if stripped.startswith(prefix):
+            return bool(stripped[len(prefix):].strip())
+    return False
+
+
 async def _explicitly_called(bot: Bot, event: GroupMessageEvent) -> bool:
     if str(event.user_id)==str(bot.self_id): return False
     if await _is_blocked_user(event.user_id): return False
+    if _starts_with_command(event.get_plaintext()): return False
     if any(seg.type=="at" and str(seg.data.get("qq"))==str(bot.self_id) for seg in event.original_message):
         return True
     return bool(event.reply and str(event.reply.sender.user_id)==str(bot.self_id))
 
 
-ai_called = on_message(rule=_explicitly_called,priority=11,block=True)
+ai_called = on_message(rule=_explicitly_called,priority=21,block=True)
 
 
 @ai_called.handle()

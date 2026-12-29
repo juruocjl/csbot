@@ -39,11 +39,18 @@ class FakeRuntimeConfig:
 
 def _load_helpers(blocked_value):
     tree = ast.parse(PLUGIN_PATH.read_text(encoding="utf-8"), filename=str(PLUGIN_PATH))
-    wanted = ("_is_blocked_user", "_human_group", "_explicitly_called")
+    wanted = (
+        "_ai_command_prefixes",
+        "_starts_with_command",
+        "_is_blocked_user",
+        "_human_group",
+        "_explicitly_called",
+    )
     nodes = [
         item
         for item in tree.body
-        if isinstance(item, ast.AsyncFunctionDef) and item.name in wanted
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and item.name in wanted
     ]
     assert {node.name for node in nodes} == set(wanted)
     namespace = {
@@ -51,6 +58,11 @@ def _load_helpers(blocked_value):
         "GroupMessageEvent": object,
         "runtime_config": FakeRuntimeConfig(blocked_value),
         "logger": types.SimpleNamespace(warning=lambda *args, **kwargs: None),
+        "get_driver": lambda: types.SimpleNamespace(
+            config=types.SimpleNamespace(
+                command_start={"/"}, memes_command_prefixes=None
+            )
+        ),
     }
     exec(
         compile(ast.Module(body=nodes, type_ignores=[]), str(PLUGIN_PATH), "exec"),
@@ -63,7 +75,7 @@ def _event(user_id, *, at_bot=False, reply_to_bot=False, reply_sender=None):
     segments = []
     if at_bot:
         segments.append(types.SimpleNamespace(type="at", data={"qq": BOT_ID}))
-    segments.append(types.SimpleNamespace(type="text", data={"text": "/ai 你好"}))
+    segments.append(types.SimpleNamespace(type="text", data={"text": "你好"}))
     reply = None
     if reply_to_bot or reply_sender is not None:
         reply = types.SimpleNamespace(
@@ -73,6 +85,9 @@ def _event(user_id, *, at_bot=False, reply_to_bot=False, reply_sender=None):
         user_id=user_id,
         original_message=segments,
         reply=reply,
+        get_plaintext=lambda: "".join(
+            seg.data.get("text", "") for seg in segments if seg.type == "text"
+        ),
     )
 
 
