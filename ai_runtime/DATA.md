@@ -93,7 +93,7 @@ print(csdata.block("上下文提供的block_id"))
 print(csdata.image("消息里[image:...]的ID"))
 ```
 
-`search` 可选过滤项：users（QQ 字符串数组）、time_start、time_end（Unix 秒或 YYYY-MM-DD / YYYY-MM-DD HH:MM:SS）、strict_time_end、limit（1–20）。返回最多 5 万候选的 BM25 结果和截断标记。`block_id` 绑定原始 record_id 列表，不依赖会重建的 span id。消息中的 `[reply:id]` 是 record_id，不是 mid。
+`search` 可选过滤项：users（QQ 字符串数组）、time_start、time_end（Unix 秒或 YYYY-MM-DD / YYYY-MM-DD HH:MM:SS）、strict_time_end、limit（1–20）。返回最多 5 万候选的 BM25 结果和截断标记。`block_id` 绑定原始 record_id 列表，不依赖会重建的 span id。消息中的 `[reply:id]` 是 record_id，不是 mid。在 QQ 群回复最开头写 [reply:record_id] 可指定引用本群对应历史消息出站（仅限当前授权群，省去默认 @提问者 且直发；网页对话不生效）。
 
 新归档的 @ 使用 `atv2` 保存被 @ 对象的 QQ 号及消息记录时取得的群内显示名。检索、引用和本轮提问可能显示 `@当时显示名([at:QQ号])`：QQ 号是身份依据，名称只是当时的显示快照，不能据此断定现在仍使用该名字。旧 `at` 记录或取名失败时只有 `[at:QQ号]`；不要用当前成员昵称补写历史。`[at:all]` 不代表具体成员。
 

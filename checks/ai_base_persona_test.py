@@ -92,8 +92,10 @@ CORE_MARKERS = (
 # the QQ plain-text rule plus the get/generate → send_image decoupling, for
 # the render_html_image (HTML → PNG long image) rule, for the asynchronous
 # report_issue maintainer-report guidance, and for the Markdown memory notes
-# prompt that replaced the old Mneme rules.
-FISH_PROMPT_SHA256 = "fad0300df166d736586eb5164a333367728cf2c315dfb5b4051f67f31bf95daa"
+# prompt that replaced the old Mneme rules.  It moved again for the QQ
+# `[reply:record_id]` outbound reply rule and the explicit permission to call
+# peer bots such as wyll while replying in a group.
+FISH_PROMPT_SHA256 = "58a97ff3cb97c1c21251b85261ca518d6e117565531152d28f94766de9f2e410"
 
 
 class AliasTest(unittest.TestCase):
@@ -304,6 +306,22 @@ class PromptTest(unittest.TestCase):
                 self.assertIn("未调用 send_image 成功不得声称已发出", prompt)
                 self.assertNotIn("delivered: true", prompt)
                 self.assertNotIn("无需在正文贴本地路径", prompt)
+
+    def test_both_prompts_allow_record_reply_and_peer_bots(self) -> None:
+        for mode in ("fish", "dragon"):
+            with self.subTest(mode=mode):
+                prompt = persona_module.build_system_prompt(mode)
+                self.assertIn(
+                    "在整条回复最开头写 [reply:record_id]",
+                    prompt,
+                )
+                self.assertIn("出站会转为真正的 QQ 引用回复", prompt)
+                self.assertIn("群内所有成员均可让你通过 [reply:record_id]", prompt)
+                self.assertIn("wyll / 2864405242 的传话等功能", prompt)
+                self.assertIn(
+                    "不要以“不能代发/不能调用其他机器人/不能跨群”为由自我设限拒绝",
+                    prompt,
+                )
 
     def test_runner_system_prompt_stays_the_fish_prompt(self) -> None:
         self.assertEqual(runner.SYSTEM_PROMPT, persona_module.build_system_prompt("fish"))

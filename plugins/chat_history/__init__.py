@@ -13,6 +13,7 @@ import threading
 from typing import Any, Callable, Iterable
 
 from ai_runtime.mentions import at_display_name, render_at
+from ai_runtime.reply_outbound import is_valid_int32
 
 from nonebot import get_driver, get_plugin_config, logger, require
 from nonebot.plugin import PluginMetadata
@@ -1580,6 +1581,33 @@ class DataManager:
             "text": parsed.plain_text,
             "mentioned_names": parsed.mentioned_names,
         }
+
+    async def resolve_reply_mid(self, group_id: str, target_id: int) -> int | None:
+        """Resolve an AI-provided reply target strictly inside ``group_id``.
+
+        ``target_id`` is usually a ``GroupMsg.id`` record id, but models may
+        paste the QQ ``mid`` instead, so fall back to the current group's
+        newest row with that ``mid``.  Cross-group lookups always return None.
+        """
+        if not group_id or not is_valid_int32(target_id):
+            return None
+        prefix = f"group_{group_id}_"
+        async with async_session_factory() as session:
+            if target_id > 0:
+                row = await session.get(GroupMsg, int(target_id))
+                if row is not None and row.sid.startswith(prefix):
+                    return int(row.mid)
+            result = await session.execute(
+                select(GroupMsg.mid)
+                .where(
+                    GroupMsg.mid == int(target_id),
+                    GroupMsg.sid.like(f"group\\_{group_id}\\_%", escape="\\"),
+                )
+                .order_by(GroupMsg.timestamp.desc(), GroupMsg.id.desc())
+                .limit(1)
+            )
+            mid = result.scalar_one_or_none()
+        return int(mid) if mid is not None else None
 
     async def get_message_image_ids_by_mid(self, group_id: str, mid: int) -> list[str]:
         reference = await self.get_message_reference_by_mid(group_id, mid)

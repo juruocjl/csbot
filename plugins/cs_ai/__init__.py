@@ -12,6 +12,7 @@ from nonebot import logger
 require("utils")
 from ..utils import async_session_factory, get_session
 from ..utils.forward import (
+    DEFAULT_DIRECT_TEXT_CHUNK_CHARS,
     DEFAULT_FORWARD_MIN_CHARS,
     DEFAULT_FORWARD_MIN_LINES,
     ForwardDeliveryUnknown,
@@ -53,6 +54,7 @@ from pathlib import Path
 import re
 from PIL import Image
 from ai_runtime.media import media_cache
+from ai_runtime.reply_outbound import resolve_outbound_reply
 from ai_runtime.openai_support import (
     is_openai_endpoint,
     normalize_openai_base_url,
@@ -1299,25 +1301,53 @@ async def ai_ask2(
                 ))
         except FileNotFoundError:
             image_notes.append('待发送的原图已淘汰，未发送低清替代图。')
+
+    async def _lookup_reply_mid(gid: str, target_id: int) -> int | None:
+        db = globals().get("chat_history_db")
+        resolver = getattr(db, "resolve_reply_mid", None)
+        if resolver is None:
+            return None
+        try:
+            return await resolver(gid, target_id)
+        except Exception as e:
+            logger.warning(f"resolve reply target failed in group {gid}: {type(e).__name__}")
+            return None
+
+    reply_plan = await resolve_outbound_reply(
+        ai_text,
+        group_id=group_id,
+        default_reply_mid=msg2id,
+        has_images=bool(image_items),
+        has_image_notes=bool(image_notes),
+        lookup_mid=_lookup_reply_mid,
+    )
+    if reply_plan.invalid_targets:
+        logger.warning(
+            f"ignored invalid reply targets in group {group_id}: "
+            f"{len(reply_plan.invalid_targets)} target(s) {list(reply_plan.invalid_targets)}"
+        )
+
     if image_items:
         # 含图回复一律直发：合并转发卡片里的图片会先落在 Bot 私聊再转群，
         # 群内必然“加载失败”。按原顺序合段直发，原始字节/GIF 帧不变。
         prefix = Message()
-        if msg2id is not None:
-            prefix += MessageSegment.reply(msg2id)
-        prefix += MessageSegment.at(uid) + " "
+        if reply_plan.reply_mid is not None:
+            prefix += MessageSegment.reply(reply_plan.reply_mid)
+        if reply_plan.include_requester_at:
+            prefix += MessageSegment.at(uid) + " "
         direct_images: list[tuple[Message | MessageSegment, str]] = []
         for segment, caption in image_items:
-            direct_images.append((segment, caption if caption and caption not in ai_text else ""))
+            direct_images.append((segment, caption if caption and caption not in reply_plan.body else ""))
         await send_group_image_reply(
-            bot, group_id, ai_text, images=direct_images, prefix=prefix,
+            bot, group_id, reply_plan.body, images=direct_images,
+            prefix=prefix if len(prefix) else None,
             render_segment=_render_at_segments, notes=image_notes)
         return None
 
-    forward_text = ai_text
+    forward_text = reply_plan.body
     if image_notes:
-        forward_text = ai_text + "\n" + "\n".join(image_notes)
-    if _should_forward_ai_result(ai_text):
+        forward_text = reply_plan.body + "\n" + "\n".join(image_notes)
+    if reply_plan.allow_forward and _should_forward_ai_result(reply_plan.body):
         # 纯长文本才走合并转发。
         sent_forward = False
         try:
@@ -1331,15 +1361,25 @@ async def ai_ask2(
         if sent_forward:
             return None
 
-    # 常规群消息回退路径：短文直发，绝不再重复发一条。
-    ai_message = _render_at_segments(ai_text)
-    if image_notes:
-        ai_message += "\n" + "\n".join(image_notes)
+    if reply_plan.explicit_reply and len(reply_plan.body) > DEFAULT_DIRECT_TEXT_CHUNK_CHARS:
+        await send_group_image_reply(
+            bot, group_id, reply_plan.body, images=[],
+            prefix=MessageSegment.reply(reply_plan.reply_mid),
+            render_segment=_render_at_segments, notes=image_notes)
+        return None
 
-    if msg2id is not None:
-        return MessageSegment.reply(msg2id) + MessageSegment.at(uid) + " " + ai_message
-    else:
-        return MessageSegment.at(uid) + " " + ai_message
+    # 常规群消息回退路径：短文直发，绝不再重复发一条。
+    ai_message = _render_at_segments(reply_plan.body)
+    if image_notes:
+        ai_message += ("\n" if len(ai_message) else "") + "\n".join(image_notes)
+
+    out = Message()
+    if reply_plan.reply_mid is not None:
+        out += MessageSegment.reply(reply_plan.reply_mid)
+    if reply_plan.include_requester_at:
+        out += MessageSegment.at(uid) + " "
+    out += ai_message
+    return out
 
 @aiask.handle()
 async def aiask_function(bot: Bot, message: GroupMessageEvent, args: Message = CommandArg()):

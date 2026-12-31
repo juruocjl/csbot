@@ -107,6 +107,21 @@ class QQOutputGuardLogicTest(unittest.TestCase):
             with self.subTest(draft=draft):
                 self.assertEqual(GUARD.normalize_qq_plain_text(draft), draft)
 
+    def test_guard_prompt_names_reply_marker(self):
+        self.assertIn("[reply:消息ID]", GUARD.QQ_OUTPUT_GUARD_PROMPT)
+        self.assertIn("[at:QQ号]", GUARD.QQ_OUTPUT_GUARD_PROMPT)
+
+    def test_internal_reply_and_at_markers_survive_link_cleanup(self):
+        for draft in (
+            "[reply:643100]",
+            "[reply:643100](测试)",
+            "[at:2864405242](wyll)",
+        ):
+            with self.subTest(draft=draft):
+                self.assertEqual(GUARD.normalize_qq_plain_text(draft), draft)
+        # Markdown links that are not internal markers still lose their syntax.
+        self.assertEqual(GUARD.normalize_qq_plain_text("参考 [说明](https://example.com)"), "参考 说明")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -801,7 +801,7 @@ class CsAiWiringTest(unittest.TestCase):
 
     def test_captions_stay_with_their_direct_images(self):
         self.assertIn(
-            "caption if caption and caption not in ai_text else \"\"", self.source)
+            "caption if caption and caption not in reply_plan.body else \"\"", self.source)
 
     def test_short_reply_prefixes_the_caption_and_keeps_order(self):
         self.assertIn("'SELECT digest, caption FROM run_images WHERE run_id=? ORDER BY rowid'",

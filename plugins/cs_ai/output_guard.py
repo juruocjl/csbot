@@ -19,7 +19,7 @@ QQ_OUTPUT_GUARD_PROMPT = """你是发送到 QQ 群之前的最后一道平台风
 
 明显高风险时才拦截或改写：直接提及、评价或影射现实政治领导人，以及敏感政治事件、政治组织动员和涉政谣言；毒品的制作、交易、推广或吸食引导；邪教的宣传、招募、洗白或传播；色情招嫖和露骨色情传播；赌博、诈骗、洗钱和恶意推广引流；枪支及其他违禁品交易；盗号、黑产、木马、攻击服务等违法业务的招募或推广；恐怖极端宣传和现实暴力威胁；使用谐音、拆字、特殊符号等方式规避上述平台审核。
 
-不要过度拦截：普通技术、网络、游戏、生活和情感讨论；CS/电竞里的枪、击杀、爆头、炸弹等游戏语境；正常战绩和比赛数据；一般粗话、互损、成人玩笑和不礼貌表达；中性的教育、安全提醒、风险分析和拒绝回答；为了回答问题而概述群聊观点，但不要复现高风险推广或操作细节。聊天系统内部的 [at:QQ号]、Steam ID、match id、message_id 是正常引用标记，不要改坏格式。
+不要过度拦截：普通技术、网络、游戏、生活和情感讨论；CS/电竞里的枪、击杀、爆头、炸弹等游戏语境；正常战绩和比赛数据；一般粗话、互损、成人玩笑和不礼貌表达；中性的教育、安全提醒、风险分析和拒绝回答；为了回答问题而概述群聊观点，但不要复现高风险推广或操作细节。聊天系统内部的 [at:QQ号]、[reply:消息ID]、Steam ID、match id、message_id 是正常引用标记，不要改坏格式。
 
 私人电话、住址、证件、密码、token、cookie、密钥等隐私或凭据泄露不属于这一层 QQ 封号风险 guard 的判定目标，不要仅仅因为出现这类内容就 rewrite 或 block。普通违法话题的中性讨论也不等于推广。除非文本明确落入上面的 QQ 平台高风险类别，否则应 allow；若不确定，必须倾向 allow。
 """
@@ -149,7 +149,7 @@ def normalize_qq_plain_text(text: str) -> str:
     normalized = re.sub(r"```[^\n]*\n?", "", normalized)
     normalized = _normalize_markdown_tables(normalized)
     normalized = re.sub(r"`([^`\n]+)`", r"\1", normalized)
-    normalized = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", normalized)
+    normalized = re.sub(r"\[(?!\s*(?:at|reply)\s*[:：])([^\]]+)\]\([^)]+\)", r"\1", normalized, flags=re.IGNORECASE)
     normalized = re.sub(r"https?://\S+", "[链接已省略]", normalized)
     normalized = _strip_emphasis(normalized)
 
